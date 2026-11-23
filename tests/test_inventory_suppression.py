@@ -14,7 +14,8 @@ from vba_sources import read_source
 
 source = read_source()
 routines = []
-for name in ['Setting', 'SuppressionFilterEnabled', 'RememberInventoryModel', 'ComponentOrParentSuppressed', 'Inventory']:
+for name in ['Setting', 'SuppressionFilterEnabled', 'RememberInventoryModel', 'ComponentOrParentSuppressed',
+             'CopiedInventoryPath', 'ComponentOrParentMissing', 'Inventory']:
     routine = re.search(r'(?ms)^Private (?:Function|Sub) ' + name + r'\(.*?^End (?:Function|Sub)', source)[0]
     routine = routine.replace('Private ', '', 1)
     routine = re.sub(r' As (?:SldWorks\.ModelDoc2|Object|Variant|Long|String|Boolean)\b', '', routine)
@@ -24,7 +25,7 @@ for name in ['Setting', 'SuppressionFilterEnabled', 'RememberInventoryModel', 'C
 constants = []
 for name in ['SW_COMPONENT_SUPPRESSED',
              'SUPPRESSION_FILTER_DISABLED', 'SUPPRESSION_FILTER_ENABLED', 'MODELS_RELATIVE_DIRECTORY',
-             'ERR_LIBRARY_COMPONENT', 'ERR_DRAWING_SETTINGS']:
+             'ERR_LIBRARY_COMPONENT', 'ERR_DRAWING_SETTINGS', 'SW_OPEN_SILENT']:
     value = re.search(r'^Private Const ' + name + r' As \w+ = (.+)$', source, re.M)[1]
     constants.append('Const ' + name + ' = ' + value)
 
@@ -46,7 +47,10 @@ End Class
 
 Class FakeComponent
     Public Name2, ReferencedConfiguration, State, ForbiddenAccess, ModelReads
-    Public Parent, Document, ResolutionResult, RemainSuppressed
+    Public Parent, Document, ResolutionResult, RemainSuppressed, Path
+    Public Function GetPathName()
+        GetPathName=Path
+    End Function
     Public Function GetSuppression2()
         GetSuppression2 = State
     End Function
@@ -116,6 +120,13 @@ Function Component(ByVal name, ByVal file, ByVal configuration, ByVal state, ByV
     Set result = New FakeComponent
     Set doc = New FakeDocument
     doc.Path = runDir & MODELS_RELATIVE_DIRECTORY & file
+    If Not fs.FolderExists(runDir & "\Models") Then
+        fs.CreateFolder runDir & "\Models"
+    End If
+    If Not fs.FileExists(doc.Path) Then
+        fs.CreateTextFile(doc.Path).Close
+    End If
+    result.Path=doc.Path
     result.Name2 = name
     result.ReferencedConfiguration = configuration
     result.State = state
@@ -237,6 +248,14 @@ Sub Main()
     Inventory assembly
     Check warnings = 1, "An unresolved active component was silently ignored."
     Check quantities.Count = 8, "An unresolved model entered the drawing queue."
+    fs.DeleteFile active.Path
+    assembly.Components=Array(first,active,hidden)
+    Set quantities=CreateObject("Scripting.Dictionary")
+    quantities.CompareMode=1
+    Inventory assembly
+    Check quantities.Count=1,"A missing parent or its cached descendant entered the queue."
+    CheckQuantity "hidden.sldprt","Default",1
+    Check warnings=3,"Missing parent paths were not logged for both skipped occurrences."
     WScript.Echo "PASS: optional suppression filter; CLI/INI precedence; filtered ancestors; quantities preserved"
 End Sub
 

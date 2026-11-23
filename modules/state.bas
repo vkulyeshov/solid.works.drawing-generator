@@ -68,6 +68,8 @@ Private runDir As String, sourceDir As String, prefix As String, templatePath As
 Private paperFormat As String, paperOrientation As String, runtimeFormatPath As String
 Private sheetWidth As Double, sheetHeight As Double, layoutSx As Double, layoutSy As Double
 Private original As SldWorks.ModelDoc2, rootModel As SldWorks.ModelDoc2, currentDrawing As SldWorks.ModelDoc2
+Private cleanupDrawingTitle As String
+Private cleanupDetailsActive As Boolean
 Private failures As Long, completed As Long, warningCount As Long, jobNumber As Long
 Private inputDimPreference As Boolean, preferenceChanged As Boolean
 Private oldEmbedFonts As Boolean, oldPdfColor As Boolean, oldPdfQuality As Boolean

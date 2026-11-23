@@ -56,25 +56,6 @@ Private Sub RestorePreferences()
     preferenceChanged = False
 End Sub
 
-Private Sub CloseSnapshots()
-    Dim docs As Variant, item As Variant, doc As SldWorks.ModelDoc2, pass As Long
-    On Error Resume Next
-    For pass = SW_DOC_ASSEMBLY To SW_DOC_PART Step -1
-        docs = sw.GetDocuments
-        If IsEmpty(docs) Then
-            Exit Sub
-        End If
-        For Each item In docs
-            Set doc = item
-            If InStr(1, doc.GetPathName, runDir & MODELS_RELATIVE_DIRECTORY, vbTextCompare) = 1 Then
-                If doc.GetType = pass Then
-                    sw.CloseDoc doc.GetTitle
-                End If
-            End If
-        Next item
-    Next pass
-End Sub
-
 Private Sub Log(ByVal text As String)
     HideBackgroundFrame
     If Len(runDir) > 0 Then

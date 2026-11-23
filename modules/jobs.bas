@@ -9,6 +9,7 @@ Private Sub ProcessJob(ByVal j As Object)
     Dim useNativeDimensions As Boolean, sixViews As Boolean
     Dim firstSheetName As String
     On Error GoTo Failed
+    cleanupDrawingTitle = ""
     Set memoryReferenceLabels = Nothing
     profileRoleDrawing = False
     profilePagedMode = False
@@ -39,6 +40,7 @@ Private Sub ProcessJob(ByVal j As Object)
     Set featurePatternGraphics = Nothing
     Set dimensionKeys = CreateObject("Scripting.Dictionary")
     outName = CStr(j("out"))
+    BeginJobBudget outName
     Log "JOB " & outName
     Dim previousDrawing As SldWorks.ModelDoc2
     Set previousDrawing = sw.GetOpenDocumentByName(runDir & DRAWINGS_RELATIVE_DIRECTORY & outName & DRAWING_EXTENSION)
@@ -99,6 +101,7 @@ Private Sub ProcessJob(ByVal j As Object)
     End If
     HideBackgroundFrame
     Set currentDrawing = d
+    cleanupDrawingTitle = d.GetTitle
     Set sheet = AsDrawing(d).GetCurrentSheet
     firstSheetName = sheet.GetName
     InitializePaper d
@@ -324,6 +327,7 @@ PersistDrawing:
     If success = False Then
         Err.Raise vbObjectError + ERR_SAVE_DRAWING, , "Drawing save failed: " & er
     End If
+    cleanupDrawingTitle = d.GetTitle
     ' Reopen to refresh cached drawing display data before PDF export.
     dimensionKeys.RemoveAll
     Set coordinateSelection = Nothing
@@ -430,41 +434,34 @@ PersistDrawing:
     End If
     AppendManifest jobNumber & vbTab & OriginalBase(doc.GetPathName) & vbTab & cfg & vbTab & bodyName & vbTab & j("qty") & vbTab & outName & DRAWING_EXTENSION & vbTab & "OK; REVIEW"
     j("status") = STATE_DONE: j("stage") = "Saved"
+    CheckExecutionBudget
     j("drawingBytes") = CStr(fs.GetFile(runDir & DRAWINGS_RELATIVE_DIRECTORY & outName & DRAWING_EXTENSION).Size)
     j("pdfBytes") = CStr(fs.GetFile(runDir & PDF_RELATIVE_DIRECTORY & outName & PDF_EXTENSION).Size)
     RecountJobResults
     SaveCheckpoint
+    WriteFailedJobs
     Log "OK " & outName
-    dimensionKeys.RemoveAll
-    Set coordinateSelection = Nothing
-    Set coordinateSourceView = Nothing
-    Set coordinateAssignedRequests = Nothing
-    coordinateRegion = Empty
-    sw.CloseDoc d.GetTitle
-    Set currentDrawing = Nothing
+    EndJobBudget
+    CacheCleanupDrawingTitle d
+    ' The caller closes documents after all local views and bodies are released.
     Exit Sub
 Failed:
     Dim msg As String
     msg = Err.Number & " " & Err.Description
+    If executionTimeoutMessage <> "" Then
+        msg = CStr(vbObjectError + ERR_EXECUTION_TIMEOUT) & " " & executionTimeoutMessage
+    End If
+    EndJobBudget
     batchFailures = batchFailures + 1
     On Error Resume Next
     j("status") = STATE_FAILED: j("stage") = msg
     RecountJobResults
     SaveCheckpoint
+    WriteFailedJobs
     Log "FAIL " & outName & " | " & msg
     AppendManifest jobNumber & vbTab & OriginalBase(CStr(j("path"))) & vbTab & cfg & vbTab & bodyName & vbTab & j("qty") & vbTab & outName & vbTab & "FAILED " & msg
-    On Error Resume Next
-    If Not doc Is Nothing Then
-        doc.ShowConfiguration2 oldCfg
-    End If
-    If Not d Is Nothing Then
-        dimensionKeys.RemoveAll
-    Set coordinateSelection = Nothing
-    Set coordinateSourceView = Nothing
-    Set coordinateAssignedRequests = Nothing
-    coordinateRegion = Empty
-        sw.CloseDoc d.GetTitle
-    End If
-    Set currentDrawing = Nothing
+    ' Do not rebuild a disposable snapshot just to restore a configuration
+    ' before closing it. Defer closure until local COM handles are released.
+    CacheCleanupDrawingTitle d
 End Sub
 

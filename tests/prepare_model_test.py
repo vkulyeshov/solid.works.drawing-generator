@@ -41,7 +41,7 @@ def prepare(model, directory, diagnostic_failures=False, reuse=False, overrides=
         settings['MaxJobAttempts'] = '20'
         (directory / 'generator.ini').write_text(''.join(f'{k}={v}\n' for k, v in settings.items()), encoding='utf-16')
         source = read_source()
-        marker = '    If Not d Is Nothing Then\n        dimensionKeys.RemoveAll'
+        marker = '    \' Do not rebuild a disposable snapshot just to restore a configuration\n'
         assert source.count(marker) == 1, 'The isolated failure diagnostic needs an unambiguous insertion point'
         diagnostic = '''    If Not d Is Nothing Then
         d.GraphicsRedraw2
@@ -50,9 +50,10 @@ def prepare(model, directory, diagnostic_failures=False, reuse=False, overrides=
         pdf.ViewPdfAfterSaving = False
         pdf.SetSheets SW_EXPORT_ALL_SHEETS, Empty
         d.Extension.SaveAs fs.BuildPath(runDir, "diagnostic-failed.pdf"), SW_SAVE_CURRENT_VERSION, SW_SAVE_SILENT, pdf, er, wr
-        dimensionKeys.RemoveAll'''
+    End If
+'''
         macro_source = directory / 'diagnostic-generator.bas'
-        macro_source.write_text(source.replace(marker, diagnostic), encoding='utf-8')
+        macro_source.write_text(source.replace(marker, diagnostic + marker), encoding='utf-8')
     rebuild(macro_source, directory / 'generator.swp')
     print(f'Test directory: {directory}; model: {model.name}')
 

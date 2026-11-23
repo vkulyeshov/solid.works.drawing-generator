@@ -16,6 +16,8 @@ base = Path(__file__).resolve().parents[1]
 fixture = work_path('controller_recovery')
 fixture.mkdir(parents=True, exist_ok=True)
 source = (base / 'launcher.vbs').read_text('utf8')
+source = source.replace('Const SHARED_LOCK_FILENAME = "SolidWorks_AirDuctDrawings.lock"',
+                        'Const SHARED_LOCK_FILENAME = "ControllerRecovery_' + str(os.getpid()) + '.lock"')
 worker = '''Sub WorkerMain()
     Dim context, marker, count, mode, cells, header
     Set context = ReadKeyValues(fso.BuildPath(sessionDir, CONTEXT_FILENAME))

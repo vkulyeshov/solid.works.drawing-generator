@@ -39,7 +39,7 @@ for name in ['MODELS_RELATIVE_DIRECTORY', 'ASSEMBLY_EXTENSION', 'PART_EXTENSION'
     constants.append('Const ' + name + ' = ' + value)
 
 harness = r'''
-Dim fs, sw, runDir, prefix, quantities
+Dim fs, sw, runDir, prefix, quantities, warnings
 Class FakeConfiguration
     Public Name
 End Class
@@ -134,6 +134,10 @@ Function AsAssembly(ByVal doc)
 End Function
 Sub Log(ByVal message)
 End Sub
+Sub Warn(ByVal message)
+    warnings=warnings+1
+    Check InStr(message,"SKIP missing")>0,"Unexpected warning: " & message
+End Sub
 Sub Check(ByVal condition, ByVal message)
     If Not condition Then
         WScript.Echo message
@@ -221,7 +225,19 @@ Sub Main()
     number = Err.Number
     Err.Clear
     On Error GoTo 0
-    Check number = vbObjectError + ERR_INVENTORY_REFERENCE, "A missing copied reference was silently omitted."
+    Check number = 0 And quantities.Count = 0 And warnings > 0, "A missing copied reference was not skipped with a warning."
+
+    root.Configurations("Default") = Array(Component("C:\source\missing.sldasm", "Default"), _
+        Component("C:\source\leaf.sldprt", "Default"))
+    ResetQuantities
+    InventoryAllSavedComponents root,"Default"
+    Check quantities.Count=1,"A missing subassembly blocked its valid sibling."
+    CheckQuantity "leaf.sldprt","Default",1
+
+    fs.DeleteFile leaf.Path
+    Set missingReference=OpenInventoryModel(leaf.Path,"Default",SW_DOC_PART,sw.Loaded)
+    Check missingReference Is Nothing,"A cached model without a file was included."
+    fs.CreateTextFile(leaf.Path).Close
 
     root.Configurations("Default") = Array(Component(root.Path, "Default"))
     ResetQuantities

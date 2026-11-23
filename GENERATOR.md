@@ -66,7 +66,13 @@ The supplied INI selects A4 portrait. If the paper settings are absent, the fall
 
 ## Generation settings
 
-`LayoutEngine=memory` is the default for all drawing types. Dimension sources and geometric deduplication remain unchanged; placement is calculated from a cached native snapshot without moving annotations through trial positions in SolidWorks. The engine applies a complete sheet assignment together and checks the actual native result. It rejects unresolved text, arrow and view collisions rather than exporting an unchecked placement. Native dimensions remain associated with their model references.
+`LayoutEngine=memory` is the default for all drawing types. Dimension sources and geometric deduplication remain unchanged; placement is normally calculated from a cached native snapshot. Linear and circular dimensions that fail geometric prediction use a bounded set of native samples, retaining the exact requested control points. This handles one-sided linear anchors and circular leaders that SolidWorks reattaches when moved. The engine applies a complete sheet assignment together and checks the actual native result. It rejects unresolved text, arrow and view collisions rather than exporting an unchecked placement. Native dimensions remain associated with their model references.
+
+The collision engine caches bounds for individual text fragments, line segments
+and arrowheads. Definitely separated bounds skip exact geometry work; touching
+and tolerance-sized gaps still use the original predicates. Moving or rebuilding
+a candidate invalidates its cached bounds. Search limits and collision rules
+are unchanged by this optimization.
 
 Each active sheet supplies its own frame, internal format blocks, notes and tables. Binding-strip graphics outside the inner frame do not reserve a large rectangle inside the drawing. Dimensions can share otherwise free space between views; actual material and neighbouring view geometry remain protected. `sheet-workspace.tsv` records the frame and occupied rectangles; `memory-layout.tsv` records verified dimension bounds. Source areas use black continuous thin circles or ovals. Matching Ukrainian letters appear in 5 mm text on leader shelves and in enlarged-view captions. Reference letters and their leaders are solved together with dimensions. `reference-graphics.tsv` records the verified leader endpoints.
 
@@ -89,6 +95,12 @@ Edit `generator.ini` to adjust generation:
 | `UpAxis=+Y` | Model up direction; also accepts `-Y`, `+X`, `-X`, `+Z`, or `-Z` |
 | `JobsPerBatch=8` | Maximum job attempts per batch; `0` disables the limit |
 | `MaxJobAttempts=3` | Persistent total attempt limit per drawing job |
+| `AutoRetryFailedJobs=0` | Finish after every selected job has been attempted. `1` explicitly enables additional passes for failed jobs, subject to `MaxJobAttempts`. Interrupted work can still resume within the attempt limit. |
+| `JobTimeoutSeconds=300` | Wall-clock limit per job attempt. VBA checks between stages and inside searches; the launcher interrupts a blocked dedicated SolidWorks process after a 10-second cleanup grace period. |
+| `LayoutTimeoutSeconds=60` | Shared wall-clock limit for candidate generation, search and repair of one sheet in the memory engine; the legacy engine applies it per view. |
+| `StartupTimeoutSeconds=180` | Launcher limit for model startup and snapshot preparation. |
+| `CleanupTimeoutSeconds=15` | Launcher limit for closing documents after a committed job result. Slow cleanup restarts the owned process while preserving that result; remaining pending jobs continue. `0` disables this limit. |
+| `RetryTimedOutJobs=0` | Do not repeat timed-out jobs automatically. Set both this and `AutoRetryFailedJobs` to `1` deliberately when retrying them with adjusted limits, subject to `MaxJobAttempts`. |
 | `MaxJobs=0` | Select all jobs; a positive value limits a new queue |
 | `JobFilter=` | Optional path or body-name substring for selecting jobs |
 | `ExcludeSuppressed=0` | Suppression filter off by default. Set `1` to skip suppressed component occurrences and their descendants. `/excludesuppressed:0|1` overrides this setting. |
@@ -102,7 +114,9 @@ cscript //nologo launcher.vbs /input:"C:\Models\Assembly.SLDASM" /out:"D:\Drawin
 
 Use `/excludesuppressed:0` to disable the filter, including when the INI enables it. Alternatively, set `ExcludeSuppressed=1` in `generator.ini`. With the filter enabled, each occurrence and its parents are checked in the active assembly configuration, including configurations referenced by subassemblies. Hidden components remain eligible. If the same file/configuration has an active occurrence elsewhere, it still receives one drawing with only the active quantity. The root input assembly is always eligible.
 
-With the filter disabled, Pack and Go includes suppressed references. The generator walks saved top-level references separately for each assembly/configuration and opens their copied model files from `Models/`, including documents unavailable through `GetModelDoc2` while suppressed. Already loaded documents are reused only when their paths match the owned copies; unavailable or stale pointers fall back to opening those copies. It does not call `SetSuppression2` or depend on unsuppressing pattern instances. Child references are captured as plain data before other configurations are activated, and each assembly/configuration plan is cached while repeated occurrences still contribute to quantities. Suppression states and source files are not saved or changed by this inventory step. Missing copied files, missing configurations and cyclic assembly references fail planning instead of silently excluding requested models.
+With the filter disabled, Pack and Go includes suppressed references. The generator walks saved top-level references separately for each assembly/configuration and opens their copied model files from `Models/`, including documents unavailable through `GetModelDoc2` while suppressed. Already loaded documents are reused only when their paths match the owned copies; unavailable or stale pointers fall back to opening those copies. It does not call `SetSuppression2` or depend on unsuppressing pattern instances. Child references are captured as plain data before other configurations are activated, and each assembly/configuration plan is cached while repeated occurrences still contribute to quantities. Suppression states and source files are not saved or changed by this inventory step. Missing configurations, corrupt existing files and cyclic assembly references still fail planning.
+
+Missing component files are skipped automatically, without an INI option. `run.log` records `WARN SKIP missing ...` with the source or expected copied path. Pack and Go omits missing sources from backups and ignores only their individual save-result entries. Available dependencies retain destination, save-status and file-integrity checks. Inventory skips a missing subassembly branch and continues its siblings. On resume, missing component jobs are removed from the checkpoint; surviving job numbers and valid artifacts are retained. Missing files found immediately before a job also remove that job rather than creating repeat failures. The input model and its root snapshot remain required. After restoring previously missing source components, use a new output folder or `/reset` to rebuild the snapshot and queue.
 
 The resolved filter value is printed as `Exclude suppressed: 0` or `1` and stored in the run settings. Use a new output directory or `/reset` after changing the filter or model suppression, so the queue is rebuilt instead of resuming its previous snapshot. A different filter value cannot resume an existing queue.
 
@@ -156,7 +170,7 @@ For a vertically projected axial profile, the same policy uses the left side for
 
 ## Output and progress
 
-Keep drawing output separate from the program directory. The console displays the current operation, completed/total jobs, and overall progress. The output folder contains:
+Keep drawing output separate from the program directory. The console displays the current operation and handled/total jobs. Handled jobs include successful and failed attempts; the final summary reports drawings and failures separately. A finished pass displays 100% even when some drawings failed; failure still returns a nonzero exit code. The output folder contains:
 
 - `Drawings/`: editable `.SLDDRW` drawings.
 - `PDF/`: exported drawings.
@@ -177,7 +191,19 @@ The launcher automatically continues between batches and after drawing errors or
 
 If the launcher itself was closed or Windows restarted, repeat the same command with the same `/out`, INI, and template path. Use a new output folder when changing paper format, template, or rendering settings.
 
-Pending jobs run before deferred retries of failed jobs. Once a job reaches `MaxJobAttempts`, it remains in `failed-jobs.tsv` and other jobs continue. After fixing its cause, increase `MaxJobAttempts` and repeat the command without `/reset` to retry it while preserving valid completed drawings.
+`AutoRetryFailedJobs=0` is the default, including when omitted from an older INI. After the first complete pass the launcher stops, reports successful and failed counts, and leaves errors in `failed-jobs.tsv`. It does not start SolidWorks again to repeat those failures. Recovery of an interrupted job and continuation of pending jobs remain enabled.
+
+To request failed-job retries after fixing their cause, set `AutoRetryFailedJobs=1` and repeat the command without `/reset`. Pending jobs run before deferred retries. `MaxJobAttempts` limits persistent attempts, including native crashes; raise it if exhausted. Completed drawings remain protected. The retry setting does not invalidate the existing checkpoint.
+
+Time limits are enabled by default even when omitted from an older INI. A positive job, startup or cleanup limit makes the launcher use a separate background SolidWorks process, so its watchdog never terminates an interactive user session. Set a limit to `0` to disable it; all three launcher limits must be zero to restore foreground behavior unless `/background` is specified. These limits do not invalidate completed drawings in the checkpoint.
+
+Job cleanup releases drawing/model references after the job routine returns, then closes its drawing and snapshot assemblies before parts. It enumerates documents once and retains only titles while closing them. Failed jobs do not rebuild a disposable model merely to restore its configuration. `CLEANUP BEGIN`, `CLEANUP STEP` and `CLEANUP END` records identify the slow operation and elapsed time. If cleanup blocks, its separate deadline preserves the committed `DONE` or `FAILED` result and resumes remaining pending work without consuming another attempt for that result.
+
+On a job timeout, the job fails with a `TIMEOUT` reason and later jobs continue. A blocked COM call is interrupted only in the dedicated process whose command line contains this run's unique macro path. The launcher records killed jobs in `timed-out-jobs.tsv`; VBA imports these markers on resume and updates its atomic checkpoint. Timed-out jobs are excluded from automatic retries by default. To retry them while keeping completed drawings, adjust the relevant limit and set `RetryTimedOutJobs=1` and `AutoRetryFailedJobs=1`; raise `MaxJobAttempts` if necessary. `/reset` also clears timeout markers. A cleanup timeout does not mark the preceding job as timed out.
+
+The memory engine spends at most 10 seconds on its stricter search before trying the existing rules that permit extension-line crossings. The sheet deadline includes both searches and repairs. Text, arrow and material collision checks remain enabled. Linear dimensions retain their measured axis. An unstable linear, diameter or radius annotation switches to bounded native samples when it has no valid prediction or its final native graphics collide; the same solver selects and verifies the resulting positions.
+
+Imported horizontal and vertical linear API types are normalized to linear layout geometry. Source annotation text is retained. Some imported Toolbox dimensions return incomplete text through `GetDisplayData` after reopening; inspect the exported PDF before diagnosing a missing printed value.
 
 To regenerate the entire queue, add `/reset` or delete `generation-state.tsv`. Matching artifact filenames can then be overwritten; unrelated files are retained. Only one launcher can generate drawings at a time.
 

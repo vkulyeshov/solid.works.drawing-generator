@@ -6,6 +6,14 @@ Option Explicit
 Const HEARTBEAT_INTERVAL_SECONDS = 15
 Const PROGRESS_POLL_MILLISECONDS = 500
 Const SHUTDOWN_GRACE_SECONDS = 10
+Const DEFAULT_JOB_TIMEOUT_SECONDS = 300
+Const DEFAULT_STARTUP_TIMEOUT_SECONDS = 180
+Const DEFAULT_CLEANUP_TIMEOUT_SECONDS = 15
+Const CLEANUP_BEGIN_PREFIX = "CLEANUP BEGIN "
+Const CLEANUP_END_PREFIX = "CLEANUP END "
+Const MAX_EXECUTION_TIMEOUT_SECONDS = 86400
+Const TIMEOUT_JOBS_FILENAME = "timed-out-jobs.tsv"
+Const EXECUTION_TIMEOUT_PREFIX = "TIMEOUT "
 
 ' API values and serialized field indices
 Const MAX_POSITIONAL_ARGUMENTS = 3
@@ -122,6 +130,8 @@ Dim backgroundMode, backgroundVerified, backgroundPID
 Dim existingPIDAtStart, existingAliveAtEnd
 Dim paperFormat, paperOrientation, drawingTemplate, templatesDirectory
 Dim excludeSuppressed
+Dim jobTimeoutSeconds, startupTimeoutSeconds, monitoredJob, monitoredJobStarted, monitorIdleStarted
+Dim cleanupTimeoutSeconds, cleanupActive, cleanupStarted, cleanupScope
 
 Sub Main()
     Set fso = CreateObject("Scripting.FileSystemObject")
@@ -177,8 +187,8 @@ Sub Main()
 End Sub
 
 Sub ControllerMain()
-    Dim key, positional, content, context, child, command, buildReport
-    Dim lastHeartbeat, result, available
+    Dim key, positional, content, context, child, command, buildReport, retryFailed
+    Dim lastHeartbeat, result, available, workerTimedOut
     currentStage = "arguments"
     If named.Exists("help") Or named.Exists("?") Then
         Usage
@@ -251,6 +261,18 @@ Sub ControllerMain()
     content = ReadIniText(iniFile)
     ResolveDrawingSettings content
     excludeSuppressed = ResolveSuppressionFilter(content)
+    jobTimeoutSeconds = TimeoutSetting(content, "JobTimeoutSeconds", DEFAULT_JOB_TIMEOUT_SECONDS)
+    startupTimeoutSeconds = TimeoutSetting(content, "StartupTimeoutSeconds", DEFAULT_STARTUP_TIMEOUT_SECONDS)
+    cleanupTimeoutSeconds = TimeoutSetting(content, "CleanupTimeoutSeconds", DEFAULT_CLEANUP_TIMEOUT_SECONDS)
+    retryFailed = IniSetting(content, "AutoRetryFailedJobs", "0")
+    If retryFailed <> "0" And retryFailed <> "1" Then
+        Err.Raise vbObjectError + ERR_ARGUMENTS, , "AutoRetryFailedJobs must be 0 or 1."
+    End If
+    retryFailed = (retryFailed = "1")
+    ' A hard COM timeout must never terminate an interactive user session.
+    If jobTimeoutSeconds > 0 Or startupTimeoutSeconds > 0 Or cleanupTimeoutSeconds > 0 Then
+        backgroundMode = True
+    End If
     currentStage = "session setup"
     lockFile = fso.BuildPath(fso.GetSpecialFolder(SPECIAL_FOLDER_TEMP), SHARED_LOCK_FILENAME)
     AcquireLock
@@ -277,6 +299,9 @@ Sub ControllerMain()
     If named.Exists("reset") Then
         If fso.FileExists(fso.BuildPath(outputDir, CHECKPOINT_FILENAME)) Then
             fso.DeleteFile fso.BuildPath(outputDir, CHECKPOINT_FILENAME), True
+        End If
+        If fso.FileExists(fso.BuildPath(outputDir, TIMEOUT_JOBS_FILENAME)) Then
+            fso.DeleteFile fso.BuildPath(outputDir, TIMEOUT_JOBS_FILENAME), True
         End If
     End If
     ' The last occurrence of each key wins in the VBA INI reader.
@@ -310,6 +335,7 @@ Sub ControllerMain()
     Say "INI:   " & iniFile
     Say "Paper: " & paperFormat & "; template: " & drawingTemplate
     Say "Exclude suppressed: " & excludeSuppressed
+    Say "Timeouts: job=" & jobTimeoutSeconds & "s; startup=" & startupTimeoutSeconds & "s; cleanup=" & cleanupTimeoutSeconds & "s"
     If backgroundMode Then
         Say "Mode: background (separate SolidWorks instance)"
     End If
@@ -334,12 +360,19 @@ Sub ControllerMain()
             fso.DeleteFile fso.BuildPath(sessionDir, BACKGROUND_STATE_FILENAME), True
         End If
         Set child = shell.Exec(command)
+        workerTimedOut = False
+        monitoredJob = "": monitorIdleStarted = Now
+        cleanupActive = False: cleanupScope = ""
         Do
             PollProgress
             If backgroundMode Then
                 FinishLingeringBackground
             End If
             If child.Status <> SHELL_PROCESS_RUNNING Then
+                Exit Do
+            End If
+            If MonitorWorkerTimeout(child) Then
+                workerTimedOut = True
                 Exit Do
             End If
             If DateDiff("s", lastHeartbeat, Now) >= HEARTBEAT_INTERVAL_SECONDS Then
@@ -349,13 +382,17 @@ Sub ControllerMain()
             WScript.Sleep PROGRESS_POLL_MILLISECONDS
         Loop
         PollProgress
-        available = child.StdOut.ReadAll
-        If Len(Trim(available)) > 0 Then
-            Say Trim(available)
-        End If
-        available = child.StdErr.ReadAll
-        If Len(Trim(available)) > 0 Then
-            Say Trim(available)
+        ' A native child can retain inherited pipe handles after the worker
+        ' is terminated. Reading them to EOF would defeat the watchdog.
+        If Not workerTimedOut Then
+            available = child.StdOut.ReadAll
+            If Len(Trim(available)) > 0 Then
+                Say Trim(available)
+            End If
+            available = child.StdErr.ReadAll
+            If Len(Trim(available)) > 0 Then
+                Say Trim(available)
+            End If
         End If
         Set result = ReadKeyValues(fso.BuildPath(sessionDir, WORKER_RESULT_FILENAME))
         exitCode = EXIT_LAUNCHER_FAILURE
@@ -365,8 +402,10 @@ Sub ControllerMain()
         Else
             Say "ERROR: worker ended without a result; process exit code=" & child.ExitCode
         End If
-        If child.ExitCode <> 0 And exitCode = EXIT_SUCCESS Then
-            exitCode = child.ExitCode
+        If Not workerTimedOut Then
+            If child.ExitCode <> 0 And exitCode = EXIT_SUCCESS Then
+                exitCode = child.ExitCode
+            End If
         End If
         If lastState <> STATE_COMPLETE And exitCode = EXIT_SUCCESS Then
             exitCode = EXIT_GENERATION_FAILURE
@@ -375,6 +414,19 @@ Sub ControllerMain()
         afterAttempts = CheckpointAttempts(outputDir)
         ArchiveDiagnostics
         If exitCode = EXIT_BATCH_PAUSED Then
+            If Not retryFailed And CheckpointPassFinished(outputDir) Then
+                ' Cleanup may time out after the final result was committed.
+                ' Finish here instead of starting CAD to rediscover an empty queue.
+                lastTotal = CheckpointTotal(outputDir)
+                lastOK = CheckpointDone(outputDir)
+                lastFailed = lastTotal - lastOK
+                exitCode = EXIT_SUCCESS
+                If lastFailed > 0 Then
+                    exitCode = EXIT_GENERATION_FAILURE
+                End If
+                Say "[" & PERCENT_COMPLETE & "% " & lastTotal & "/" & lastTotal & "] Pass finished; drawings=" & lastOK & "/" & lastTotal & "; failed=" & lastFailed & "; automatic retries disabled."
+                Exit Do
+            End If
             If afterDone <= beforeDone And afterAttempts <= beforeAttempts Then
                 exitCode = EXIT_GENERATION_FAILURE
                 Say "ERROR: batch made no checkpoint progress."
@@ -400,6 +452,106 @@ Sub ControllerMain()
     End If
     Say "Exit code: " & exitCode
 End Sub
+
+Function TimeoutSetting(ByVal content, ByVal key, ByVal fallback)
+    Dim value, number
+    value = IniSetting(content, key, CStr(fallback))
+    If Not IsNumeric(value) Then
+        Err.Raise vbObjectError + ERR_ARGUMENTS, , key & " must be an integer from 0 to 86400."
+    End If
+    number = CDbl(value)
+    If number < 0 Or number > MAX_EXECUTION_TIMEOUT_SECONDS Or number <> Fix(number) Then
+        Err.Raise vbObjectError + ERR_ARGUMENTS, , key & " must be an integer from 0 to 86400."
+    End If
+    TimeoutSetting = CLng(number)
+End Function
+
+Sub TrackJobBudget(ByVal message)
+    If Left(message, Len("JOB ")) = "JOB " Then
+        cleanupActive = False: cleanupScope = ""
+        monitoredJob = Mid(message, Len("JOB ") + 1)
+        monitoredJobStarted = Now
+    ElseIf Left(message, Len("OK ")) = "OK " Or Left(message, Len("FAIL ")) = "FAIL " Then
+        ' The committed terminal record starts the cleanup deadline, including
+        ' local COM destructors before the explicit CLEANUP BEGIN message.
+        cleanupActive = True: cleanupStarted = Now
+        cleanupScope = message
+        monitoredJob = ""
+        monitorIdleStarted = Now
+    ElseIf Left(message, Len(CLEANUP_BEGIN_PREFIX)) = CLEANUP_BEGIN_PREFIX Then
+        If Not cleanupActive Then
+            cleanupStarted = Now
+        End If
+        cleanupActive = True
+        cleanupScope = Mid(message, Len(CLEANUP_BEGIN_PREFIX) + 1)
+    ElseIf Left(message, Len(CLEANUP_END_PREFIX)) = CLEANUP_END_PREFIX Then
+        cleanupActive = False: cleanupScope = ""
+        monitorIdleStarted = Now
+    End If
+End Sub
+
+Function TerminateTimedOutBackground()
+    Dim service, processes, process
+    TerminateTimedOutBackground = False
+    Set service = GetObject("winmgmts:\\.\root\cimv2")
+    Set processes = service.ExecQuery("Select * from Win32_Process Where Name='SLDWORKS.exe'")
+    For Each process In processes
+        If Not IsNull(process.CommandLine) Then
+            If InStr(1, process.CommandLine, runtimeMacro, vbTextCompare) > 0 Then
+                If process.Terminate(EXIT_LAUNCHER_FAILURE) = 0 Then
+                    TerminateTimedOutBackground = True
+                    Say "Terminated timed-out dedicated SolidWorks PID=" & process.ProcessId
+                End If
+            End If
+        End If
+    Next
+End Function
+
+Function MonitorWorkerTimeout(ByVal child)
+    Dim expired, message, stream, stopped, resultCode, cleanupExpired
+    expired = False
+    cleanupExpired = False
+    If cleanupActive And cleanupTimeoutSeconds > 0 Then
+        expired = (DateDiff("s", cleanupStarted, Now) >= cleanupTimeoutSeconds)
+        cleanupExpired = expired
+        message = EXECUTION_TIMEOUT_PREFIX & "cleanup exceeded " & cleanupTimeoutSeconds & " seconds: " & cleanupScope
+    ElseIf Len(monitoredJob) > 0 Then
+        If jobTimeoutSeconds > 0 Then
+            expired = (DateDiff("s", monitoredJobStarted, Now) >= jobTimeoutSeconds + SHUTDOWN_GRACE_SECONDS)
+            message = EXECUTION_TIMEOUT_PREFIX & "job exceeded " & jobTimeoutSeconds & " seconds: " & monitoredJob
+        End If
+    ElseIf startupTimeoutSeconds > 0 Then
+        expired = (DateDiff("s", monitorIdleStarted, Now) >= startupTimeoutSeconds)
+        message = EXECUTION_TIMEOUT_PREFIX & "startup or batch cleanup exceeded " & startupTimeoutSeconds & " seconds"
+    End If
+    If Not expired Then
+        Exit Function
+    End If
+    Say message
+    stopped = False
+    If backgroundMode Then
+        stopped = TerminateTimedOutBackground()
+    End If
+    If child.Status = SHELL_PROCESS_RUNNING Then
+        child.Terminate
+    End If
+    resultCode = EXIT_GENERATION_FAILURE
+    If stopped And cleanupExpired And fso.FileExists(fso.BuildPath(outputDir, CHECKPOINT_FILENAME)) Then
+        ' OK/FAIL already committed this job. Preserve its result and original
+        ' error; restart the worker without charging another job attempt.
+        resultCode = EXIT_BATCH_PAUSED
+        Say "Restarting after slow cleanup; committed job results are retained."
+    ElseIf stopped And Len(monitoredJob) > 0 Then
+        ' The CAD process is dead before this durable marker is written.
+        ' VBA imports it on resume and commits its own atomic checkpoint.
+        Set stream = fso.OpenTextFile(fso.BuildPath(outputDir, TIMEOUT_JOBS_FILENAME), FILE_FOR_APPENDING, True, FILE_UNICODE)
+        stream.WriteLine monitoredJob & vbTab & CleanLine(message)
+        stream.Close
+        resultCode = EXIT_BATCH_PAUSED
+    End If
+    WriteWorkerResult resultCode, message
+    MonitorWorkerTimeout = True
+End Function
 
 Sub ResolveDrawingSettings(ByVal content)
     Dim iniDirectory, configuredTemplate, configuredDirectory
@@ -736,10 +888,11 @@ Sub PollProgress()
                 outputDir = fields(PROGRESS_OUTPUT_FIELD)
             End If
             lastMessage = fields(PROGRESS_MESSAGE_FIELD)
+            TrackJobBudget lastMessage
             percentage = "--"
             If lastTotal > 0 Then
                 percentage = Fix(PERCENT_COMPLETE * lastDone / lastTotal)
-                If lastState <> STATE_COMPLETE And percentage >= PERCENT_COMPLETE Then
+                If lastState <> STATE_COMPLETE And lastState <> STATE_FAILED And percentage >= PERCENT_COMPLETE Then
                     percentage = PERCENT_PENDING_MAX
                 End If
                 If lastState = STATE_COMPLETE Then
@@ -996,7 +1149,8 @@ Sub Usage()
     WScript.Echo "See README.md beside this script for runtime instructions."
     WScript.Echo "Existing output resumes generation-state.tsv. Delete that file, or add /reset, to regenerate all jobs."
     WScript.Echo "JobsPerBatch in INI limits one batch (default 8). Background batches restart SolidWorks automatically."
-    WScript.Echo "Failed jobs do not stop later batches. MaxJobAttempts in INI limits persistent attempts per job (default 3)."
+    WScript.Echo "Failed jobs do not stop pending jobs. AutoRetryFailedJobs=0 ends after the first pass (default)."
+    WScript.Echo "AutoRetryFailedJobs=1 enables deferred retries, bounded by MaxJobAttempts (default 3)."
     WScript.Echo "Permanent failures are listed in failed-jobs.tsv; a finished queue with failures exits with code 2."
     WScript.Echo "Exit code 0 means complete success; 1 launcher/crash; 2 model validation, macro or drawing failure."
 End Sub
@@ -1063,6 +1217,30 @@ Function CheckpointTotal(ByVal path)
             End If
         End If
     Next
+End Function
+
+Function CheckpointPassFinished(ByVal path)
+    Dim stateFile, line, cells, count
+    CheckpointPassFinished = False
+    stateFile = fso.BuildPath(path, CHECKPOINT_FILENAME)
+    If Not fso.FileExists(stateFile) Then
+        Exit Function
+    End If
+    count = 0
+    For Each line In Split(ReadUnicode(stateFile), vbCrLf)
+        cells = Split(line, vbTab)
+        If IsCheckpointJobRow(cells) Then
+            count = count + 1
+            If cells(CHECKPOINT_STATUS_FIELD) = STATE_DONE Then
+                If Not CheckpointArtifactsValid(path, cells) Then
+                    Exit Function
+                End If
+            ElseIf cells(CHECKPOINT_STATUS_FIELD) <> STATE_FAILED Then
+                Exit Function
+            End If
+        End If
+    Next
+    CheckpointPassFinished = (count > 0)
 End Function
 
 Function IsCheckpointJobRow(ByVal cells)

@@ -3,7 +3,7 @@ Option Explicit
 Public Sub main()
     Dim source As SldWorks.ModelDoc2, p As String, cfg As String, key As Variant, job As Object
     Dim errNumber As Long, errText As String
-    Dim retryBatch As Boolean, attemptSetting As String, dimensionColorValue As Long
+    Dim retryBatch As Boolean, autoRetryFailedJobs As Boolean, attemptSetting As String, dimensionColorValue As Long
     Dim sourceWasClean As Boolean
     On Error GoTo Fatal
     Set sw = Application.SldWorks
@@ -15,6 +15,8 @@ Public Sub main()
     completed = 0: failures = 0: warningCount = 0: jobNumber = 0: viewCounter = 0
     batchFailures = 0: interruptedJobNumber = 0
     ReadSettings sw.GetCurrentMacroPathFolder & SETTINGS_RELATIVE_PATH
+    ConfigureExecutionBudgets
+    autoRetryFailedJobs = FailedJobRetryEnabled()
     excludeSuppressed = SuppressionFilterEnabled()
     progressPath = Setting("LauncherProgress", "")
     dimensionColorValue = DrawingDimensionColor()
@@ -149,6 +151,7 @@ Public Sub main()
             job.Remove "doc"
         End If
     Next key
+    ReleaseJobReferences
     CloseSnapshots
     If backgroundOwned Then
         sw.CloseDoc original.GetTitle
@@ -167,7 +170,16 @@ Public Sub main()
     WriteFailedJobs
     For Each key In jobs.Keys
         Set job = jobs(key)
-        If JobEligible(job, retryBatch) Then
+        If Not CheckpointModelAvailable(job) Then
+            If interruptedJobNumber = CLng(job("number")) Then
+                interruptedJobNumber = 0
+            End If
+            jobs.Remove key
+            plannedJobs = jobs.Count
+            RecountJobResults
+            SaveCheckpoint
+            WriteFailedJobs
+        ElseIf JobEligible(job, retryBatch) Then
             jobNumber = CLng(job("number"))
             job("attempts") = CLng(job("attempts")) + 1
             jobAttempt = CLng(job("attempts"))
@@ -176,12 +188,9 @@ Public Sub main()
             attempts = attempts + 1
             Log "ATTEMPT " & job("out") & " " & job("attempts") & "/" & maxJobAttempts
             ProcessJob job
+            ' ProcessJob locals are gone before closing drawing/model documents.
+            FinishJobCleanup job
             interruptedJobNumber = 0
-            WriteFailedJobs
-            Set flatBody = Nothing
-            Set memoryReferenceLabels = Nothing
-            ' Close copied assemblies before copied parts, after ProcessJob releases locals.
-            CloseSnapshots
             If CLng(Setting("JobsPerBatch", DEFAULT_BATCH_SIZE_TEXT)) > 0 Then
                 If attempts >= CLng(Setting("JobsPerBatch", DEFAULT_BATCH_SIZE_TEXT)) Then
                     Exit For
@@ -195,8 +204,10 @@ Public Sub main()
         End If
         DoEvents
     Next key
+    Log CLEANUP_BEGIN_PREFIX & "batch"
     RestorePreferences
     CloseSnapshots
+    Log CLEANUP_END_PREFIX & "batch"
     Log "BATCH END drawings=" & completed & " failed=" & failures & " attempts=" & attempts & " warnings=" & warningCount
     If Not logFile Is Nothing Then
         logFile.Close
@@ -219,8 +230,10 @@ Public Sub main()
         ReportProgress STATE_COMPLETE, "Drawings=" & completed & "; warnings=" & warningCount
     ElseIf HasRunnableJobs() Then
         ReportProgress STATE_PAUSED, "Batch saved; drawings=" & completed & "/" & plannedJobs & "; failed=" & failures & "; continuing automatically"
+    ElseIf Not autoRetryFailedJobs Then
+        ReportProgress STATE_FAILED, "Pass finished; drawings=" & completed & "/" & plannedJobs & "; failed=" & failures & "; automatic retries disabled. See failed-jobs.tsv."
     Else
-        ReportProgress STATE_FAILED, "All jobs attempted; drawings=" & completed & "; failed=" & failures & "; selected=" & plannedJobs & "; attempt limits reached. See failed-jobs.tsv."
+        ReportProgress STATE_FAILED, "No eligible jobs remain; drawings=" & completed & "; failed=" & failures & "; selected=" & plannedJobs & "; failed jobs reached their attempt limit or timeout policy. See failed-jobs.tsv."
     End If
     Debug.Print "Drawing pack: " & completed & " drawings; " & failures & " failures. " & runDir
     If Setting("ShowSummary", "0") = "1" Then

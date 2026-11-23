@@ -123,33 +123,45 @@ Private Sub LoadCheckpoint()
         If InStr(1, CStr(j("path")), runDir & MODELS_RELATIVE_DIRECTORY, vbTextCompare) <> 1 Then
             Err.Raise vbObjectError + ERR_CHECKPOINT_INVALID, , "Snapshot path is outside output/Models."
         End If
-        If Not fs.FileExists(CStr(j("path"))) Then
-            Err.Raise vbObjectError + ERR_CHECKPOINT_INVALID, , "Snapshot model missing. Use /reset."
-        End If
-        If j("status") = STATE_DONE Then
-            If ArtifactsValid(j) Then
-                completed = completed + 1
-            Else
-                j("status") = STATE_PENDING: j("stage") = "Artifact missing or changed; regenerate"
-                j("attempts") = 0
+        If CheckpointModelAvailable(j) Then
+            If j("status") = STATE_DONE Then
+                If ArtifactsValid(j) Then
+                    completed = completed + 1
+                Else
+                    j("status") = STATE_PENDING: j("stage") = "Artifact missing or changed; regenerate"
+                    j("attempts") = 0
+                End If
+            ElseIf j("status") = STATE_RUNNING Then
+                j("status") = STATE_FAILED
+                j("stage") = "Interrupted at: " & CStr(j("stage"))
+                If CLng(j("attempts")) < maxJobAttempts Then
+                    interruptedJobNumber = CLng(j("number"))
+                End If
+            ElseIf j("status") <> STATE_PENDING And j("status") <> STATE_FAILED Then
+                Err.Raise vbObjectError + ERR_CHECKPOINT_INVALID, , "Invalid checkpoint job status."
             End If
-        ElseIf j("status") = STATE_RUNNING Then
-            j("status") = STATE_FAILED
-            j("stage") = "Interrupted at: " & CStr(j("stage"))
-            If CLng(j("attempts")) < maxJobAttempts Then
-                interruptedJobNumber = CLng(j("number"))
-            End If
-        ElseIf j("status") <> STATE_PENDING And j("status") <> STATE_FAILED Then
-            Err.Raise vbObjectError + ERR_CHECKPOINT_INVALID, , "Invalid checkpoint job status."
+            jobs.Add CStr(j("number")), j
         End If
-        jobs.Add CStr(j("number")), j
     Loop
     stream.Close
     If jobs.Count = 0 Then
         Err.Raise vbObjectError + ERR_CHECKPOINT_INVALID, , "Checkpoint has no jobs."
     End If
+    ApplyJobTimeoutMarkers
     RecountJobResults
 End Sub
+
+Private Function CheckpointModelAvailable(ByVal job As Object) As Boolean
+    Dim path As String
+    path = CStr(job("path"))
+    If fs.FileExists(path) Then
+        CheckpointModelAvailable = True
+    ElseIf StrComp(path, snapshotPath, vbTextCompare) = 0 Then
+        Err.Raise vbObjectError + ERR_SNAPSHOT_MISSING, , "Snapshot input model is absent: " & path
+    Else
+        Warn "SKIP missing queued component: " & path & "; job=" & CStr(job("out"))
+    End If
+End Function
 
 Private Sub RecountJobResults()
     Dim key As Variant, job As Object
@@ -169,7 +181,7 @@ Private Function HasPendingJobs() As Boolean
     Dim key As Variant, job As Object
     For Each key In jobs.Keys
         Set job = jobs(key)
-        If job("status") = STATE_PENDING And CLng(job("attempts")) < maxJobAttempts Then
+        If job("status") = STATE_PENDING And CLng(job("attempts")) < maxJobAttempts And Not JobTimedOut(job) Then
             HasPendingJobs = True
             Exit Function
         End If
@@ -180,21 +192,32 @@ Private Function HasRunnableJobs() As Boolean
     Dim key As Variant, job As Object
     For Each key In jobs.Keys
         Set job = jobs(key)
-        If job("status") <> STATE_DONE And CLng(job("attempts")) < maxJobAttempts Then
-            HasRunnableJobs = True
-            Exit Function
+        If job("status") <> STATE_DONE And CLng(job("attempts")) < maxJobAttempts And Not JobTimedOut(job) Then
+            If job("status") = STATE_PENDING Or CLng(job("number")) = interruptedJobNumber Or FailedJobRetryEnabled() Then
+                HasRunnableJobs = True
+                Exit Function
+            End If
         End If
     Next key
 End Function
 
+Private Function FailedJobRetryEnabled() As Boolean
+    Dim value As String
+    value = Setting("AutoRetryFailedJobs", DEFAULT_AUTO_RETRY_FAILED_JOBS_TEXT)
+    If value <> "0" And value <> "1" Then
+        Err.Raise vbObjectError + ERR_DRAWING_SETTINGS, , "AutoRetryFailedJobs must be 0 or 1."
+    End If
+    FailedJobRetryEnabled = (value = "1")
+End Function
+
 Private Function JobEligible(ByVal job As Object, ByVal retryBatch As Boolean) As Boolean
-    If job("status") = STATE_DONE Or CLng(job("attempts")) >= maxJobAttempts Then
+    If job("status") = STATE_DONE Or CLng(job("attempts")) >= maxJobAttempts Or JobTimedOut(job) Then
         Exit Function
     End If
     If interruptedJobNumber > 0 Then
         JobEligible = (CLng(job("number")) = interruptedJobNumber)
     ElseIf retryBatch Then
-        JobEligible = (job("status") = STATE_FAILED)
+        JobEligible = (job("status") = STATE_FAILED And FailedJobRetryEnabled())
     Else
         JobEligible = (job("status") = STATE_PENDING)
     End If
@@ -210,7 +233,7 @@ Private Sub WriteFailedJobs()
     For Each key In jobs.Keys
         Set job = jobs(key)
         If job("status") = STATE_FAILED Then
-            stream.WriteLine Cell(job("number")) & vbTab & Cell(job("path")) & vbTab & Cell(job("cfg")) & vbTab & Cell(job("body")) & vbTab & job("attempts") & vbTab & maxJobAttempts & vbTab & CStr(CLng(job("attempts")) < maxJobAttempts) & vbTab & Cell(job("stage"))
+            stream.WriteLine Cell(job("number")) & vbTab & Cell(job("path")) & vbTab & Cell(job("cfg")) & vbTab & Cell(job("body")) & vbTab & job("attempts") & vbTab & maxJobAttempts & vbTab & CStr(CLng(job("attempts")) < maxJobAttempts And Not JobTimedOut(job) And FailedJobRetryEnabled()) & vbTab & Cell(job("stage"))
         End If
     Next key
     stream.Close
@@ -237,6 +260,7 @@ Private Function ArtifactsValid(ByVal j As Object) As Boolean
 End Function
 
 Private Sub JobStage(ByVal j As Object, ByVal stage As String)
+    CheckExecutionBudget
     j("stage") = stage
     SaveCheckpoint
     Log "STAGE " & CStr(j("out")) & " | " & stage

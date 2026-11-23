@@ -17,9 +17,31 @@ Private Sub EnsureFolder(ByVal path As String)
     fs.CreateFolder path
 End Sub
 
+Private Function SnapshotSourceFiles(ByVal names As Variant, ByVal rootPath As String) As Variant
+    Dim name As Variant, available As Object, baseName As String
+    If Not fs.FileExists(rootPath) Then
+        Err.Raise vbObjectError + ERR_DEPENDENCY_MISSING, , "Input model is absent: " & rootPath
+    End If
+    Set available = CreateObject("Scripting.Dictionary")
+    available.CompareMode = vbTextCompare
+    For Each name In names
+        If Not fs.FileExists(CStr(name)) Then
+            Warn "SKIP missing dependency: " & CStr(name)
+        Else
+            baseName = fs.GetFileName(CStr(name))
+            If available.Exists(baseName) Then
+                Err.Raise vbObjectError + ERR_DEPENDENCY_COLLISION, , "Duplicate dependency filenames. Use unique filenames before Pack and Go: " & CStr(name)
+            End If
+            available.Add baseName, CStr(name)
+        End If
+    Next name
+    SnapshotSourceFiles = available.Items
+End Function
+
 Private Function ConfigureSnapshotTargets(ByVal pg As Object, ByVal names As Variant) As Variant
     Dim targets As Variant, documentStates As Variant, fileIndex As Long
     Dim folder As String, target As String, seen As Object
+    Dim missing As Boolean, excluded As Boolean
     folder = fs.GetAbsolutePathName(runDir & MODELS_RELATIVE_PATH)
     ' Let Pack and Go manage imported CAD dependencies as well as native documents.
     ' SetDocumentSaveToNames can reject a list containing a linked STEP document.
@@ -40,29 +62,65 @@ Private Function ConfigureSnapshotTargets(ByVal pg As Object, ByVal names As Var
     Set seen = CreateObject("Scripting.Dictionary")
     seen.CompareMode = vbTextCompare
     For fileIndex = LBound(names) To UBound(names)
-        If Len(CStr(targets(fileIndex))) = 0 Then
+        If Not fs.FileExists(CStr(names(fileIndex))) Then
+            targets(fileIndex) = ""
+            missing = True
+        ElseIf Len(CStr(targets(fileIndex))) = 0 Then
             Err.Raise vbObjectError + ERR_PACK_TARGETS, , "Pack and Go excluded a required dependency: " & CStr(names(fileIndex))
+        Else
+            target = fs.GetAbsolutePathName(CStr(targets(fileIndex)))
+            If StrComp(fs.GetParentFolderName(target), folder, vbTextCompare) <> 0 Then
+                Err.Raise vbObjectError + ERR_PACK_TARGETS, , "Pack and Go destination is outside Models: " & target
+            End If
+            If StrComp(fs.GetExtensionName(target), fs.GetExtensionName(CStr(names(fileIndex))), vbTextCompare) <> 0 Then
+                Err.Raise vbObjectError + ERR_PACK_TARGETS, , "Pack and Go changed a dependency file type: " & target
+            End If
+            If seen.Exists(target) Then
+                Err.Raise vbObjectError + ERR_PACK_TARGETS, , "Duplicate Pack and Go destination: " & target
+            End If
+            seen.Add target, True
         End If
-        target = fs.GetAbsolutePathName(CStr(targets(fileIndex)))
-        If StrComp(fs.GetParentFolderName(target), folder, vbTextCompare) <> 0 Then
-            Err.Raise vbObjectError + ERR_PACK_TARGETS, , "Pack and Go destination is outside Models: " & target
-        End If
-        If StrComp(fs.GetExtensionName(target), fs.GetExtensionName(CStr(names(fileIndex))), vbTextCompare) <> 0 Then
-            Err.Raise vbObjectError + ERR_PACK_TARGETS, , "Pack and Go changed a dependency file type: " & target
-        End If
-        If seen.Exists(target) Then
-            Err.Raise vbObjectError + ERR_PACK_TARGETS, , "Duplicate Pack and Go destination: " & target
-        End If
-        seen.Add target, True
     Next fileIndex
+    If missing Then
+        ' Keep the full dependency order; an empty destination excludes one file.
+        ' Some linked-CAD packages reject manual arrays. Their absent entries
+        ' are still omitted from backup, result checks and snapshot validation.
+        On Error Resume Next
+        Err.Clear
+        excluded = pg.SetDocumentSaveToNames(targets)
+        Err.Clear
+        On Error GoTo 0
+        If Not excluded Then
+            Warn "PACK could not explicitly exclude missing dependencies; their result entries will be ignored"
+        End If
+    End If
     Log "PACK destination names configured; files=" & seen.Count
     ConfigureSnapshotTargets = targets
 End Function
 
+Private Sub ValidateSnapshotResults(ByVal results As Variant, ByVal destinationNames As Variant)
+    Dim fileIndex As Long
+    If Not IsArray(results) Then
+        Err.Raise vbObjectError + ERR_PACK_RESULT, , "Pack and Go returned no status array."
+    End If
+    If LBound(results) <> LBound(destinationNames) Or UBound(results) <> UBound(destinationNames) Then
+        Err.Raise vbObjectError + ERR_PACK_RESULT, , "Pack and Go status count does not match the dependency list."
+    End If
+    For fileIndex = LBound(results) To UBound(results)
+        If Len(CStr(destinationNames(fileIndex))) > 0 Then
+            If CLng(results(fileIndex)) <> SW_PACK_SAVE_SUCCEEDED Then
+                Err.Raise vbObjectError + ERR_PACK_STATUS, , "Pack and Go error " & CStr(results(fileIndex)) & " | " & CStr(destinationNames(fileIndex))
+            End If
+        Else
+            Log "PACK ignored missing dependency result; index=" & fileIndex & "; status=" & CStr(results(fileIndex))
+        End If
+    Next fileIndex
+End Sub
+
 Private Function MakeSnapshot(ByVal doc As SldWorks.ModelDoc2) As String
-    Dim extension As SldWorks.ModelDocExtension, pg As SldWorks.PackAndGo, names As Variant, results As Variant, n As Variant, seen As Object
+    Dim extension As SldWorks.ModelDocExtension, pg As SldWorks.PackAndGo, names As Variant, results As Variant, n As Variant
     Dim backupList As Object, backupComplete As Boolean, savedError As Long, savedText As String
-    Dim destinationNames As Variant, fileIndex As Long
+    Dim destinationNames As Variant, fileIndex As Long, availableNames As Variant
     On Error GoTo SnapshotFailed
     Log "PACK get object"
     Set extension = doc.Extension
@@ -75,22 +133,13 @@ Private Function MakeSnapshot(ByVal doc As SldWorks.ModelDoc2) As String
     pg.FlattenToSingleFolder = True
     Log "PACK get names"
     pg.GetDocumentNames names
-    Set seen = CreateObject("Scripting.Dictionary"): seen.CompareMode = 1
-    For Each n In names
-        If Not fs.FileExists(CStr(n)) Then
-            Err.Raise vbObjectError + ERR_DEPENDENCY_MISSING, , "Missing reference: " & CStr(n)
-        End If
-        If seen.Exists(fs.GetFileName(CStr(n))) Then
-            Err.Raise vbObjectError + ERR_DEPENDENCY_COLLISION, , "Duplicate dependency filenames. Use unique filenames before Pack and Go: " & CStr(n)
-        End If
-        seen.Add fs.GetFileName(CStr(n)), True
-    Next n
+    availableNames = SnapshotSourceFiles(names, doc.GetPathName)
     prefix = SNAPSHOT_PREFIX & Format$(Now, TIMESTAMP_FORMAT) & "_"
     destinationNames = ConfigureSnapshotTargets(pg, names)
     EnsureFolder runDir & SOURCE_BACKUP_RELATIVE_DIRECTORY & prefix
     Set backupList = fs.CreateTextFile(runDir & SOURCE_BACKUP_INDEX_RELATIVE_PATH, True, True)
     backupList.WriteLine "Original" & vbTab & "Backup"
-    For Each n In names
+    For Each n In availableNames
         fs.CopyFile CStr(n), runDir & SOURCE_BACKUP_RELATIVE_DIRECTORY & prefix & "\" & fs.GetFileName(CStr(n)), False
         backupList.WriteLine CStr(n) & vbTab & "SourceBackup\" & prefix & "\" & fs.GetFileName(CStr(n))
     Next n
@@ -99,28 +148,23 @@ Private Function MakeSnapshot(ByVal doc As SldWorks.ModelDoc2) As String
     Log "SOURCE exact file backups created before Pack and Go"
     Log "PACK save"
     results = doc.Extension.SavePackAndGo(pg)
-    If IsEmpty(results) Then
-        Err.Raise vbObjectError + ERR_PACK_RESULT, , "Pack and Go returned no status."
-    End If
-    For Each n In results
-        If CLng(n) <> 0 Then
-            Err.Raise vbObjectError + ERR_PACK_STATUS, , "Pack and Go error " & CStr(n)
-        End If
-    Next n
+    ValidateSnapshotResults results, destinationNames
     ' SavePackAndGo can serialize source documents even when opened read-only.
     ' Restore their exact bytes from the pre-operation backup before committing a plan.
-    RestoreSnapshotSources names
+    RestoreSnapshotSources availableNames
     sourceStamp = FileStamp(sourcePath)
     MakeSnapshot = runDir & MODELS_RELATIVE_DIRECTORY & prefix & fs.GetFileName(doc.GetPathName)
     If Not fs.FileExists(MakeSnapshot) Then
         Err.Raise vbObjectError + ERR_SNAPSHOT_MISSING, , "Snapshot assembly is absent."
     End If
     For fileIndex = LBound(destinationNames) To UBound(destinationNames)
-        If Not fs.FileExists(destinationNames(fileIndex)) Then
-            Err.Raise vbObjectError + ERR_SNAPSHOT_MISSING, , "Snapshot file is absent: " & destinationNames(fileIndex)
-        End If
-        If fs.GetFile(destinationNames(fileIndex)).Size = 0 Then
-            Err.Raise vbObjectError + ERR_SNAPSHOT_MISSING, , "Snapshot file is empty: " & destinationNames(fileIndex)
+        If Len(CStr(destinationNames(fileIndex))) > 0 Then
+            If Not fs.FileExists(destinationNames(fileIndex)) Then
+                Err.Raise vbObjectError + ERR_SNAPSHOT_MISSING, , "Snapshot file is absent: " & destinationNames(fileIndex)
+            End If
+            If fs.GetFile(destinationNames(fileIndex)).Size = 0 Then
+                Err.Raise vbObjectError + ERR_SNAPSHOT_MISSING, , "Snapshot file is empty: " & destinationNames(fileIndex)
+            End If
         End If
     Next fileIndex
     Log "SNAPSHOT " & MakeSnapshot
@@ -134,7 +178,7 @@ SnapshotFailed:
         backupList.Close
     End If
     If backupComplete Then
-        RestoreSnapshotSources names
+        RestoreSnapshotSources availableNames
     End If
     On Error GoTo 0
     Err.Raise savedError, "MakeSnapshot", savedText

@@ -17,7 +17,8 @@ Private Function CopiedInventoryPath(ByVal referencePath As String) As String
         candidate = runDir & MODELS_RELATIVE_DIRECTORY & prefix & name
     End If
     If Len(name) = 0 Or fs.FileExists(candidate) = False Then
-        Err.Raise vbObjectError + ERR_INVENTORY_REFERENCE, , "Copied component is absent from Models: " & referencePath
+        Warn "SKIP missing copied component: " & referencePath & "; expected=" & candidate
+        Exit Function
     End If
     CopiedInventoryPath = fs.GetAbsolutePathName(candidate)
 End Function
@@ -42,6 +43,11 @@ End Sub
 
 Private Function OpenInventoryModel(ByVal path As String, ByVal cfg As String, ByVal docType As Long, ByVal models As Object) As Object
     Dim doc As Object, error As Long, warning As Long, loadedPath As String
+    Set OpenInventoryModel = Nothing
+    If Not fs.FileExists(path) Then
+        Warn "SKIP missing copied component before opening: " & path
+        Exit Function
+    End If
     If models.Exists(path) Then
         On Error Resume Next
         Set doc = models(path)
@@ -120,27 +126,29 @@ Private Function SavedInventoryReferences(ByVal doc As Object, ByVal cfg As Stri
             Set component = item
             stage = "Mapping copied component path"
             path = CopiedInventoryPath(component.GetPathName)
-            RememberLoadedInventoryModel component, path, models
-            stage = "Reading component type: " & path
-            extension = LCase$(fs.GetExtensionName(path))
-            Select Case extension
-                Case ASSEMBLY_EXTENSION
-                    docType = SW_DOC_ASSEMBLY
-                Case PART_EXTENSION
-                    docType = SW_DOC_PART
-                Case Else
-                    Set model = component.GetModelDoc2
-                    If model Is Nothing Then
-                        Err.Raise vbObjectError + ERR_INVENTORY_REFERENCE, , "Cannot determine copied component type: " & path
-                    End If
-                    docType = model.GetType
-            End Select
-            Set reference = CreateObject("Scripting.Dictionary")
-            reference.Add "path", path
-            stage = "Reading referenced configuration: " & path
-            reference.Add "cfg", CStr(component.ReferencedConfiguration)
-            reference.Add "type", docType
-            references.Add reference
+            If Len(path) > 0 Then
+                RememberLoadedInventoryModel component, path, models
+                stage = "Reading component type: " & path
+                extension = LCase$(fs.GetExtensionName(path))
+                Select Case extension
+                    Case ASSEMBLY_EXTENSION
+                        docType = SW_DOC_ASSEMBLY
+                    Case PART_EXTENSION
+                        docType = SW_DOC_PART
+                    Case Else
+                        Set model = component.GetModelDoc2
+                        If model Is Nothing Then
+                            Err.Raise vbObjectError + ERR_INVENTORY_REFERENCE, , "Cannot determine copied component type: " & path
+                        End If
+                        docType = model.GetType
+                End Select
+                Set reference = CreateObject("Scripting.Dictionary")
+                reference.Add "path", path
+                stage = "Reading referenced configuration: " & path
+                reference.Add "cfg", CStr(component.ReferencedConfiguration)
+                reference.Add "type", docType
+                references.Add reference
+            End If
         Next item
     End If
     stage = "Caching assembly references"
@@ -163,16 +171,22 @@ Private Sub InventorySavedAssembly(ByVal asm As Object, ByVal cfg As String, ByV
     stack.Add key, True
     Set references = SavedInventoryReferences(asm, cfg, plans, models)
     For Each reference In references
-        childKey = LCase$(CStr(reference("path")) & "|" & CStr(reference("cfg")))
-        If quantities.Exists(childKey) Then
-            Set job = quantities(childKey)
-            Set doc = job("doc")
+        If Not fs.FileExists(CStr(reference("path"))) Then
+            Warn "SKIP missing copied component during traversal: " & CStr(reference("path"))
         Else
-            Set doc = OpenInventoryModel(CStr(reference("path")), CStr(reference("cfg")), CLng(reference("type")), models)
-        End If
-        Set job = RememberInventoryModel(doc, CStr(reference("cfg")))
-        If CLng(reference("type")) = SW_DOC_ASSEMBLY Then
-            InventorySavedAssembly doc, CStr(reference("cfg")), plans, stack, models
+            childKey = LCase$(CStr(reference("path")) & "|" & CStr(reference("cfg")))
+            If quantities.Exists(childKey) Then
+                Set job = quantities(childKey)
+                Set doc = job("doc")
+            Else
+                Set doc = OpenInventoryModel(CStr(reference("path")), CStr(reference("cfg")), CLng(reference("type")), models)
+            End If
+            If Not doc Is Nothing Then
+                Set job = RememberInventoryModel(doc, CStr(reference("cfg")))
+                If CLng(reference("type")) = SW_DOC_ASSEMBLY Then
+                    InventorySavedAssembly doc, CStr(reference("cfg")), plans, stack, models
+                End If
+            End If
         End If
     Next reference
     stack.Remove key
@@ -210,6 +224,19 @@ Private Function ComponentOrParentSuppressed(ByVal component As Object) As Boole
     Loop
 End Function
 
+Private Function ComponentOrParentMissing(ByVal component As Object) As Boolean
+    Dim current As Object, path As String
+    Set current = component
+    Do While Not current Is Nothing
+        path = CopiedInventoryPath(CStr(current.GetPathName))
+        If Len(path) = 0 Then
+            ComponentOrParentMissing = True
+            Exit Function
+        End If
+        Set current = current.GetParent
+    Loop
+End Function
+
 Private Sub Inventory(ByVal asm As SldWorks.ModelDoc2)
     Dim comps As Variant, i As Long, c As Object, doc As Object, j As Object, k As String
     comps = AsAssembly(asm).GetComponents(False)
@@ -220,6 +247,8 @@ Private Sub Inventory(ByVal asm As SldWorks.ModelDoc2)
         Set c = comps(i)
         If ComponentOrParentSuppressed(c) Then
             Log "INVENTORY skipped suppressed component or descendant: " & c.Name2
+        ElseIf ComponentOrParentMissing(c) Then
+            Log "INVENTORY skipped missing component or descendant: " & c.Name2
         Else
             Set doc = c.GetModelDoc2
             If doc Is Nothing Then
@@ -230,14 +259,18 @@ Private Sub Inventory(ByVal asm As SldWorks.ModelDoc2)
                     localCopy = runDir & MODELS_RELATIVE_DIRECTORY & prefix & fs.GetFileName(doc.GetPathName)
                     Log "LIBRARY using copied model: " & localCopy
                     If fs.FileExists(localCopy) = False Then
-                        Err.Raise vbObjectError + ERR_LIBRARY_COMPONENT, , "Local copy absent: " & localCopy
-                    End If
-                    Set doc = sw.OpenDoc6(localCopy, doc.GetType, 1, c.ReferencedConfiguration, openError, openWarning)
-                    If doc Is Nothing Then
-                        Err.Raise vbObjectError + ERR_LIBRARY_COMPONENT, , "Cannot open copied library component: " & localCopy
+                        Warn "SKIP missing copied library component: " & localCopy
+                        Set doc = Nothing
+                    Else
+                        Set doc = sw.OpenDoc6(localCopy, doc.GetType, SW_OPEN_SILENT, c.ReferencedConfiguration, openError, openWarning)
+                        If doc Is Nothing Then
+                            Err.Raise vbObjectError + ERR_LIBRARY_COMPONENT, , "Cannot open copied library component: " & localCopy
+                        End If
                     End If
                 End If
-                Set j = RememberInventoryModel(doc, CStr(c.ReferencedConfiguration))
+                If Not doc Is Nothing Then
+                    Set j = RememberInventoryModel(doc, CStr(c.ReferencedConfiguration))
+                End If
             End If
         End If
     Next i
@@ -245,6 +278,10 @@ End Sub
 
 Private Sub AddModelJobs(ByVal doc As SldWorks.ModelDoc2, ByVal cfg As String, ByVal qty As Long)
     Dim bodies As Variant, i As Long, b As Object, k As String
+    If Not fs.FileExists(doc.GetPathName) Then
+        Warn "SKIP missing component before planning drawings: " & doc.GetPathName
+        Exit Sub
+    End If
     If doc.GetConfigurationByName(cfg) Is Nothing Then
         Err.Raise vbObjectError + ERR_CONFIGURATION, , "Configuration absent: " & cfg
     End If

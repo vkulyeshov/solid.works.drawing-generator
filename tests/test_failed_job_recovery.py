@@ -36,7 +36,7 @@ bad[4] = '__missing_body_for_recovery_test__'
 state.write_bytes(('\r\n'.join('\t'.join(row) for row in [header, done, bad, good]) + '\r\n').encode('utf-16'))
 ini = fixture / 'retry-test.ini'
 settings = (fixture / 'test.ini').read_text('utf-16')
-settings += '\r\nMaxJobAttempts=2\r\nJobsPerBatch=1\r\n'
+settings += '\r\nMaxJobAttempts=2\r\nJobsPerBatch=1\r\nAutoRetryFailedJobs=1\r\n'
 ini.write_bytes(settings.encode('utf-16'))
 environment = dict(os.environ)
 command = [str(Path(os.environ['WINDIR']) / 'System32/cscript.exe'), '//nologo', str(launcher),
