@@ -37,7 +37,7 @@ namespace SemanticDrawings
 
         private double[] AssemblyPaperBounds(Context context)
         {
-            var points = Enumerable.Range(0, 8).Select(index => Transform(Enumerable.Range(0, 3).Select(axis => geometry.Bounds[axis + (((index >> axis) & 1) * 3)]).ToArray(), context.Matrix)).ToArray();
+            var points = Enumerable.Range(0, 8).Select(index => PaperPoint(context, Enumerable.Range(0, 3).Select(axis => geometry.Bounds[axis + (((index >> axis) & 1) * 3)]).ToArray())).ToArray();
             return new[] { points.Min(point => point[0]), points.Min(point => point[1]), points.Max(point => point[0]), points.Max(point => point[1]) };
         }
 
@@ -128,13 +128,25 @@ namespace SemanticDrawings
             }
             else
             {
-                main = MakeView("*Front", sheetWidth * 0.30, sheetHeight * 0.75, sheetWidth * 0.48, sheetHeight * 0.34, 1, false);
-                lower = AssemblySection(main, sheetWidth * 0.30, sheetHeight * 0.285);
-                MakeView("*Isometric", sheetWidth * 0.80, sheetHeight * 0.80, sheetWidth * 0.32, sheetHeight * 0.32, 0.5, false);
+                main = MakeView(LongAssembly ? FaceView(SheetPlan.BroadAssemblyFaceAxis(geometry)) : "*Front",
+                    sheetWidth * (LongAssembly ? 0.50 : 0.30), sheetHeight * (LongAssembly ? 0.77 : 0.75),
+                    LongAssembly ? sheetWidth - WideViewMargin : sheetWidth * 0.48,
+                    sheetHeight * (LongAssembly ? 0.20 : 0.34), 1, false);
+                if (LongAssembly && main.View.ScaleDecimal < SheetPlan.MinimumMainScale(geometry))
+                {
+                    throw new SheetCapacityException("The complete longitudinal assembly view needs a wider sheet.");
+                }
+                lower = AssemblySection(main, sheetWidth * (LongAssembly ? 0.50 : 0.30), sheetHeight * 0.285);
+                MakeView("*Isometric", sheetWidth * (LongAssembly ? 0.25 : 0.80), sheetHeight * (LongAssembly ? 0.50 : 0.80),
+                    sheetWidth * 0.32, sheetHeight * 0.32, 0.5, false);
             }
             AssemblyOverall(main, 0, "bottom", "overall-width");
+            RepeatedElementCallouts(main);
             AssemblyOverall(main, 1, "right", "overall-height");
-            AssemblyOverall(lower, 0, "bottom", "overall-width");
+            if (main.Break == null)
+            {
+                AssemblyOverall(lower, 0, "bottom", "overall-width");
+            }
             if (end == null)
             {
                 AssemblyOverall(lower, 1, "left", "overall-depth");
@@ -239,13 +251,18 @@ namespace SemanticDrawings
 
         private void PlaceAssemblySectionCaptions()
         {
+            var sheet = (Sheet)sheetDocument.GetCurrentSheet();
+            var properties = (double[])sheet.GetProperties2();
+            double sheetScale = properties[2] / properties[3];
             foreach (var context in viewContexts.Where(context => result.FullSections.Contains(context.View.Name)))
             {
-                var bounds = AssemblyPaperBounds(context);
+                var bounds = context.Bounds;
                 foreach (var note in (context.View.GetNotes() as object[] ?? new object[0]).OfType<Note>())
                 {
                     if (note.GetText().Contains("РОЗРІЗ"))
                     {
+                        note.SetText(SheetPlan.SectionCaption(note.GetText(), context.View.ScaleDecimal, sheetScale,
+                            result.RotatedSections.Contains(context.View.Name)));
                         ((Annotation)note.GetAnnotation()).SetPosition2(sheetWidth * 0.52, bounds[1] - 0.004, 0);
                     }
                 }
@@ -254,14 +271,24 @@ namespace SemanticDrawings
 
         private Context AssemblySection(Context main, double x, double y, bool axialEndParent = false)
         {
-            var origin = geometry.AxisOrigin ?? Enumerable.Range(0, 3).Select(axis => (geometry.Bounds[axis] + geometry.Bounds[axis + 3]) / 2).ToArray();
+            var origin = !LongAssembly && geometry.AxisOrigin != null ? geometry.AxisOrigin
+                : Enumerable.Range(0, 3).Select(axis => (geometry.Bounds[axis] + geometry.Bounds[axis + 3]) / 2).ToArray();
+            // Native cutting geometry uses true, unfolded coordinates, just like
+            // dimension references. SolidWorks folds it with the parent view.
             var at = Transform(origin, main.Matrix);
-            bool horizontal = !axialEndParent && Math.Abs(main.Matrix[geometry.Axis * 3]) >= Math.Abs(main.Matrix[geometry.Axis * 3 + 1]);
-            var bodyBounds = AssemblyPaperBounds(main);
+            bool horizontal = LongAssembly || (!axialEndParent && Math.Abs(main.Matrix[geometry.Axis * 3]) >= Math.Abs(main.Matrix[geometry.Axis * 3 + 1]));
+            var bodyBounds = main.Break == null ? AssemblyPaperBounds(main) : UnbrokenBounds(main.Matrix);
             // Keep horizontal cut-end labels beyond the vertical dimension lanes.
             // A label on the silhouette would obstruct every possible witness line.
-            var a = horizontal ? new[] { Math.Max(SectionMarkerLeftLimit, bodyBounds[0] - HorizontalSectionMarkerLane), at[1], 0 } : new[] { at[0], bodyBounds[1] - NearAssemblyLane, 0 };
-            var b = horizontal ? new[] { Math.Min(sheetWidth - SectionMarkerRightMargin, bodyBounds[2] + HorizontalSectionMarkerLane), at[1], 0 } : new[] { at[0], bodyBounds[3] + NearAssemblyLane, 0 };
+            double left = bodyBounds[0] - HorizontalSectionMarkerLane;
+            double right = bodyBounds[2] + HorizontalSectionMarkerLane;
+            if (main.Break == null)
+            {
+                left = Math.Max(SectionMarkerLeftLimit, left);
+                right = Math.Min(sheetWidth - SectionMarkerRightMargin, right);
+            }
+            var a = horizontal ? new[] { left, at[1], 0 } : new[] { at[0], bodyBounds[1] - NearAssemblyLane, 0 };
+            var b = horizontal ? new[] { right, at[1], 0 } : new[] { at[0], bodyBounds[3] + NearAssemblyLane, 0 };
             var sketch = (Sketch)main.View.GetSketch();
             var matrix = (double[])((MathTransform)sketch.ModelToSketchTransform).ArrayData;
             a = Transform(a, matrix);
@@ -286,12 +313,13 @@ namespace SemanticDrawings
             section.ExcludeFasteners = true;
             view.SetDisplayMode3(false, SwApi.HiddenLinesRemoved, false, false);
             drawing.ForceRebuild3(false);
-            var outline = (double[])view.GetOutline();
-            var fitted = SheetPlan.FitViewCenter(x, y, outline, sheetWidth, sheetHeight);
-            var position = (double[])view.Position;
-            view.Position = new[] { position[0] + fitted[0] - (outline[0] + outline[2]) / 2, position[1] + fitted[1] - (outline[1] + outline[3]) / 2 };
-            var context = new Context { View = view };
+            var breakState = FitAssemblySection(view, x, y, main.View.ScaleDecimal, main.Break);
+            var context = new Context { View = view, Break = breakState };
             Refresh(context);
+            if (!SheetPlan.InsideFrame(context.Bounds, sheetWidth, sheetHeight))
+            {
+                throw new SheetCapacityException("The full section overlaps the border or title block.");
+            }
             viewContexts.Add(context);
             result.Views++;
             result.FullSections.Add(view.Name);

@@ -38,15 +38,24 @@ namespace SemanticDrawings
                         doc.Visible = true;
                         host.Application.ActivateDoc3(doc.GetTitle(), false, 0, ref error);
                         var geometry = Geometry.Read(doc);
+                        Console.WriteLine("Read geometry: " + geometry.Family + "; bounds=" + string.Join(",", geometry.Bounds));
+                        // Preserve the useful geometry even if a later feature COM call fails.
+                        report.Add(geometry);
+                        File.WriteAllText(output, json.Serialize(report), Encoding.UTF8);
                         var feature = doc.FirstFeature() as Feature;
                         var seen = new HashSet<string>();
-                        while (feature != null)
+                        var seenFeatures = new HashSet<string>();
+                        while (feature != null && seenFeatures.Add(feature.Name))
                         {
                             var display = feature.GetFirstDisplayDimension() as DisplayDimension;
                             while (display != null)
                             {
                                 var dimension = display.GetDimension2(0) as Dimension;
-                                if (dimension != null && seen.Add(dimension.FullName))
+                                if (dimension != null && !seen.Add(dimension.FullName))
+                                {
+                                    break;
+                                }
+                                if (dimension != null)
                                 {
                                     geometry.FeatureDimensions.Add(new ModelDimensionInfo { Feature = feature.Name, FeatureType = feature.GetTypeName2(), Name = dimension.FullName, Type = display.Type2, Value = dimension.SystemValue });
                                 }
@@ -57,7 +66,6 @@ namespace SemanticDrawings
                             feature = feature.GetNextFeature() as Feature;
                         }
 
-                        report.Add(geometry);
                     }
                     catch (Exception ex)
                     {

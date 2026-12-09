@@ -106,6 +106,20 @@ namespace SemanticDrawings
                 }
             }
 
+            foreach (var expected in (result.BrokenViews ?? new List<BrokenViewResult>()).Where(item => item.View == view.Name))
+            {
+                if (!view.IsBroken() || (view.GetBreakLines() as object[] ?? new object[0]).Length
+                    < result.BrokenViews.Count(item => item.View == view.Name))
+                {
+                    errors.Add("The planned native view break was not saved: " + view.Name);
+                }
+                if (Math.Abs(view.BreakLineGap - BreakPlanner.PaperGap) > ValueTolerance || expected.High <= expected.Low
+                    || expected.TrueLength <= expected.High - expected.Low)
+                {
+                    errors.Add("The saved break gap or true model length is invalid: " + view.Name);
+                }
+            }
+
             foreach (var expected in result.ProfileCircles.Where(circle => circle.View == view.Name))
             {
                 var sketch = view.GetSketch() as Sketch;
@@ -348,7 +362,10 @@ namespace SemanticDrawings
                                 errors.Add("A projected view has an independent scale.");
                             }
 
-                            views.Add(new { name = view.Name, type = view.Type, model = reference, viewScale = view.ScaleDecimal, cosmeticThreads = view.GetCThreadCount(), modelToView = ((MathTransform)view.ModelToViewTransform).ArrayData });
+                            var nativeSection = view.GetSection() as DrSection;
+                            views.Add(new { name = view.Name, type = view.Type, model = reference, viewScale = view.ScaleDecimal, cosmeticThreads = view.GetCThreadCount(), modelToView = ((MathTransform)view.ModelToViewTransform).ArrayData,
+                                sectionArrows = nativeSection == null ? null : nativeSection.GetArrowInfo(), sectionLabels = nativeSection == null ? null : nativeSection.GetTextInfo(),
+                                nativeBreaks = (view.GetBreakLines() as object[] ?? new object[0]).Length });
                             var viewDisplays = new List<DisplayDimension>();
                             var display = view.GetFirstDisplayDimension5() as DisplayDimension;
                             while (display != null)
@@ -374,6 +391,10 @@ namespace SemanticDrawings
                                 {
                                     plannedDisplays.Add(display);
                                     viewDisplays.Add(display);
+                                    if (!NativeLayout.DimensionStrokesInsideFrame(display, expected.Width, expected.Height))
+                                    {
+                                        errors.Add("Dimension graphics overlap the frame or title block: " + name);
+                                    }
                                     if (job.Result.CentredDimensions.Select(DimensionKey).Contains(name) && !NativeLayout.TextBetweenArrows(display))
                                     {
                                         errors.Add("A dimension that fits between its arrows has moved outside them: " + name);
@@ -496,7 +517,10 @@ namespace SemanticDrawings
                             {
                                 var mainMatrix = (double[])((MathTransform)standalone.First().ModelToViewTransform).ArrayData;
                                 var isoMatrix = (double[])((MathTransform)standalone.Last().ModelToViewTransform).ArrayData;
-                                if (mainMatrix[4] * isoMatrix[4] <= 0 || mainMatrix[4] * isoMatrix[5] <= 0)
+                                bool upright = job.Result.IsometricOrientationVersion >= 2
+                                    ? AssemblyOrientation.IsUpright(isoMatrix, job.Result.IsometricUpAxis, job.Result.IsometricUpSign)
+                                    : mainMatrix[4] * isoMatrix[4] > 0 && mainMatrix[4] * isoMatrix[5] > 0;
+                                if (!upright)
                                 {
                                     errors.Add("The saved assembly camera does not follow the main-view up direction.");
                                 }

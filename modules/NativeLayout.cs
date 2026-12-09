@@ -267,6 +267,13 @@ namespace SemanticDrawings
             return DimensionLines(ink).Any(line => centreLines.Any(axis => CoincidesWithCentreLine(line, axis)));
         }
 
+        public static bool DimensionStrokesInsideFrame(DisplayDimension display, double width, double height)
+        {
+            var ink = new Ink { Display = display };
+            Read(ink);
+            return ink.Lines.All(line => SheetPlan.StrokeInsideFrame(line, width, height));
+        }
+
         private static bool Fits(Ink candidate, IEnumerable<Ink> placed, IEnumerable<View> views, double width, double height, IEnumerable<double[]> centreLines)
         {
             // Reserve the fixed datum corridors of larger dimensions before
@@ -306,7 +313,8 @@ namespace SemanticDrawings
                 return false;
             }
 
-            if (candidate.Text.Any(box => !SheetPlan.InsideFrame(box, width, height)))
+            if (candidate.Text.Any(box => !SheetPlan.InsideFrame(box, width, height))
+                || candidate.Lines.Any(line => !SheetPlan.StrokeInsideFrame(line, width, height)))
             {
                 return false;
             }

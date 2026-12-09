@@ -79,6 +79,8 @@ namespace SemanticDrawings
         public List<AssemblyProfileGeometry> AssemblyProfiles = new List<AssemblyProfileGeometry>();
         public List<ThreadSpecification> AssemblyThreads = new List<ThreadSpecification>();
         public bool AxialAssembly;
+        public bool BreakGeometryVerified = true;
+        public List<BreakFaceGeometry> BreakFaces = new List<BreakFaceGeometry>();
         public double Extent(int axis)
         {
             return Bounds[axis + 3] - Bounds[axis];
@@ -187,14 +189,21 @@ namespace SemanticDrawings
                 }
 
                 Console.WriteLine("GEOMETRY faces");
+                int breakFaceIndex = 0;
+                string bodyIdentity = body.Name;
+                int firstBreakFace = result.BreakFaces.Count;
                 foreach (Face2 face in (object[])body.GetFaces())
                 {
                     var surface = (Surface)face.GetSurface();
+                    var breakBounds = (double[])face.GetBox();
+                    double area = face.GetArea();
+                    string faceIdentity = bodyIdentity + "|face:" + breakFaceIndex++;
                     if (surface.IsPlane())
                     {
-                        double area = face.GetArea();
                         var parameters = (double[])surface.PlaneParams;
-                        result.Planes.Add(new PlaneGeometry { Normal = parameters.Take(3).ToArray(), Origin = parameters.Skip(3).Take(3).ToArray(), Area = area, NativeFace = face });
+                        var normal = parameters.Take(3).ToArray();
+                        result.BreakFaces.Add(BreakFaceGeometry.FromAnalytic("plane", breakBounds, normal, area, 0, faceIdentity));
+                        result.Planes.Add(new PlaneGeometry { Normal = normal, Origin = parameters.Skip(3).Take(3).ToArray(), Area = area, NativeFace = face, FaceBounds = breakBounds });
                         if (area > capArea)
                         {
                             cap = face;
@@ -204,28 +213,36 @@ namespace SemanticDrawings
                     else if (surface.IsCylinder())
                     {
                         var parameters = (double[])surface.CylinderParams;
+                        var breakFace = BreakFaceGeometry.FromAnalytic("cylinder", breakBounds, parameters.Skip(3).Take(3).ToArray(), area, parameters[6], faceIdentity);
+                        result.BreakFaces.Add(breakFace);
                         var cylinder = new CylinderGeometry
                         {
                             Origin = parameters.Take(3).ToArray(),
                             Axis = parameters.Skip(3).Take(3).ToArray(),
                             Radius = parameters[6],
-                            Area = face.GetArea(),
+                            Area = area,
                             Bore = face.FaceInSurfaceSense(),
                             NativeFace = face
                         };
                         cylinder.Direction = Dominant(cylinder.Axis);
+                        if (breakFace.Kind != "cylinder" && BreakFaceGeometry.CylinderStrip(face, cylinder.Axis))
+                        {
+                            breakFace.SetCylinderStrip(cylinder.Origin, cylinder.Radius, cylinder.Bore);
+                        }
                         if (Math.Abs(cylinder.Axis[cylinder.Direction]) < AxisCosine)
                         {
+                            result.BreakGeometryVerified = false;
                             continue;
                         }
 
-                        var faceBounds = (double[])face.GetBox();
+                        var faceBounds = breakBounds;
                         cylinder.Low = faceBounds[cylinder.Direction];
                         cylinder.High = faceBounds[cylinder.Direction + 3];
                         result.Cylinders.Add(cylinder);
                     }
                     else if (surface.IsCone())
                     {
+                        result.BreakFaces.Add(BreakFaceGeometry.FromAnalytic("other", breakBounds, null, area, 0, faceIdentity));
                         var parameters = (double[])surface.ConeParams2;
                         var cone = new ConeGeometry { Origin = parameters.Take(3).ToArray(), Axis = parameters.Skip(3).Take(3).ToArray(), Radius = parameters[6], HalfAngle = parameters[7] };
                         cone.Edges.AddRange(((object[])face.GetEdges()).Cast<Edge>().Select(ReadEdge));
@@ -252,7 +269,16 @@ namespace SemanticDrawings
                             }
                         }
                     }
+                    else
+                    {
+                        result.BreakFaces.Add(BreakFaceGeometry.FromAnalytic("other", breakBounds, null, area, 0, faceIdentity));
+                        result.BreakGeometryVerified = false;
+                    }
                 }
+                int bodyAxis = Enumerable.Range(0, 3).OrderByDescending(axis => bodyBounds[axis + 3] - bodyBounds[axis]).First();
+                var direction = new double[3];
+                direction[bodyAxis] = 1;
+                BreakFaceGeometry.FinalizeExtrusion(result.BreakFaces.Skip(firstBreakFace), direction);
             }
 
             if (cap != null)

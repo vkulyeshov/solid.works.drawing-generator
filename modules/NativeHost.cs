@@ -14,6 +14,8 @@ namespace SemanticDrawings
         private const int StartupTimeoutMilliseconds = 150000;
         private const int StartupPollMilliseconds = 250;
         private const int ShutdownGraceMilliseconds = 5000;
+        private const int ShutdownWaitMultiplier = 2;
+        private const int DocumentCleanupTimeoutMilliseconds = 5000;
         private Process owned;
         private bool oldInputDimension;
         private int[] oldFrame;
@@ -174,6 +176,66 @@ namespace SemanticDrawings
             }
         }
 
+        public static bool RunBoundedCleanup(Action cleanup, Action abort, int timeoutMilliseconds)
+        {
+            if (timeoutMilliseconds <= 0)
+            {
+                throw new ArgumentOutOfRangeException("timeoutMilliseconds");
+            }
+            int expired = 0;
+            using (var completed = new ManualResetEvent(false))
+            {
+                var watchdog = new Thread(delegate ()
+                {
+                    if (!completed.WaitOne(timeoutMilliseconds))
+                    {
+                        Interlocked.Exchange(ref expired, 1);
+                        abort();
+                    }
+                });
+                watchdog.IsBackground = true;
+                watchdog.Start();
+                try
+                {
+                    cleanup();
+                }
+                finally
+                {
+                    completed.Set();
+                    // No delayed watchdog may survive into the next job.
+                    watchdog.Join();
+                }
+            }
+            return expired == 0;
+        }
+
+        public void CloseOwnedDocuments(Action<string> log)
+        {
+            if (!Alive)
+            {
+                return;
+            }
+            var clock = Stopwatch.StartNew();
+            bool completed = false;
+            try
+            {
+                completed = RunBoundedCleanup(delegate { Application.CloseAllDocuments(true); }, Abort, DocumentCleanupTimeoutMilliseconds);
+            }
+            catch (Exception error)
+            {
+                Abort();
+                log("WARN owned document cleanup: " + error.Message);
+            }
+            finally
+            {
+                if (!completed)
+                {
+                    log("WARN owned document cleanup did not complete; dedicated SolidWorks was terminated");
+                }
+                log("TIMING owned document cleanup | " + clock.Elapsed.TotalSeconds.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + " seconds");
+            }
+        }
+
         public void Dispose()
         {
             if (owned == null)
@@ -185,7 +247,7 @@ namespace SemanticDrawings
             var application = Application;
             owned = null;
             Application = null;
-            var cleanup = new Thread(delegate ()
+            StopOwnedProcess(process, delegate ()
             {
                 try
                 {
@@ -206,16 +268,44 @@ namespace SemanticDrawings
                 catch
                 {
                 }
-            });
-            cleanup.IsBackground = true;
-            cleanup.Start();
-            cleanup.Join(ShutdownGraceMilliseconds);
-            if (!process.HasExited && !process.WaitForExit(ShutdownGraceMilliseconds))
-            {
-                process.Kill();
-            }
-
+            }, ShutdownGraceMilliseconds);
             process.Dispose();
+        }
+
+        public static void StopOwnedProcess(Process process, Action gracefulShutdown, int graceMilliseconds)
+        {
+            if (graceMilliseconds <= 0)
+            {
+                throw new ArgumentOutOfRangeException("graceMilliseconds");
+            }
+            // Run COM cleanup on its owning apartment. A separate non-COM thread
+            // enforces the server deadline if the quit request blocks.
+            var deadline = new Thread(delegate ()
+            {
+                try
+                {
+                    if (!process.WaitForExit(graceMilliseconds * ShutdownWaitMultiplier))
+                    {
+                        process.Kill();
+                    }
+                }
+                catch (InvalidOperationException)
+                {
+                }
+                catch (System.ComponentModel.Win32Exception)
+                {
+                }
+            });
+            deadline.IsBackground = true;
+            deadline.Start();
+            try
+            {
+                gracefulShutdown();
+            }
+            catch
+            {
+            }
+            deadline.Join();
         }
     }
 }

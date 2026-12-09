@@ -29,6 +29,7 @@ namespace SemanticDrawings
     public static class AssemblyGeometry
     {
         private const double MinimumAutomaticClearance = 0.002;
+        private const int NormalComponentBody = 1;
         public static AssemblyGap[] Clearances(PartGeometry geometry)
         {
             var gaps = new System.Collections.Generic.List<AssemblyGap>();
@@ -85,29 +86,53 @@ namespace SemanticDrawings
                 }
                 var matrix = (double[])((MathTransform)component.Transform2).ArrayData;
                 object bodyInfo;
-                foreach (Body2 body in component.GetBodies3(0, out bodyInfo) as object[] ?? new object[0])
+                int bodyIndex = 0;
+                string componentGeometryKey = component.GetPathName() + "|" + component.ReferencedConfiguration;
+                var componentBodies = component.GetBodies3(0, out bodyInfo) as object[] ?? new object[0];
+                var bodyKinds = (bodyInfo as Array ?? new int[0]).Cast<object>().Select(value => Convert.ToInt32(value)).ToArray();
+                foreach (Body2 body in componentBodies)
                 {
+                    bool normalBody = bodyIndex < bodyKinds.Length && bodyKinds[bodyIndex] == NormalComponentBody;
+                    string bodyKey = componentGeometryKey + "|" + body.Name;
+                    bodyIndex++;
+                    if (!normalBody)
+                    {
+                        bodyKey += "|instance:" + component.Name2;
+                    }
+                    string orientationKey = string.Join(",", matrix.Take(9).Select(Geometry.Key));
+                    int faceIndex = 0;
                     var box = (double[])body.GetBodyBox();
                     var extents = Enumerable.Range(0, 3).Select(axis => box[axis + 3] - box[axis]).ToArray();
+                    int bodyAxis = Enumerable.Range(0, 3).OrderByDescending(axis => extents[axis]).First();
+                    var localDirection = new double[3];
+                    localDirection[bodyAxis] = 1;
+                    var bodyDirection = Map(localDirection, matrix, true);
                     double middleExtent = extents.OrderBy(value => value).ElementAt(1);
                     bool plate = extents.Min() < middleExtent * 0.25;
                     bool rounded = false;
                     int firstPlane = geometry.Planes.Count;
+                    int firstBreakFace = geometry.BreakFaces.Count;
                     foreach (Face2 face in body.GetFaces() as object[] ?? new object[0])
                     {
                         var surface = (Surface)face.GetSurface();
+                        var localBox = (double[])face.GetBox();
+                        var corners = Enumerable.Range(0, 8).Select(index => Map(Enumerable.Range(0, 3).Select(axis => localBox[axis + (((index >> axis) & 1) * 3)]).ToArray(), matrix)).ToArray();
+                        var faceBounds = Enumerable.Range(0, 3).Select(axis => corners.Min(point => point[axis])).Concat(Enumerable.Range(0, 3).Select(axis => corners.Max(point => point[axis]))).ToArray();
+                        double area = face.GetArea();
+                        string sourceIdentity = bodyKey + "|face:" + faceIndex++ + "|rotation:" + orientationKey;
                         if (surface.IsPlane())
                         {
                             var parameters = (double[])surface.PlaneParams;
-                            var normal = Map((double[])face.Normal, matrix, true);
+                            var localNormal = (double[])face.Normal;
+                            var normal = Map(localNormal, matrix, true);
                             var origin = Map(parameters.Skip(3).Take(3).ToArray(), matrix);
-                            var localBox = (double[])face.GetBox();
-                            var corners = Enumerable.Range(0, 8).Select(index => Map(Enumerable.Range(0, 3).Select(axis => localBox[axis + (((index >> axis) & 1) * 3)]).ToArray(), matrix)).ToArray();
-                            var faceBounds = Enumerable.Range(0, 3).Select(axis => corners.Min(point => point[axis])).Concat(Enumerable.Range(0, 3).Select(axis => corners.Max(point => point[axis]))).ToArray();
-                            geometry.Planes.Add(new PlaneGeometry { Origin = origin, Normal = normal, Area = face.GetArea(), ComponentKey = component.Name2, FaceBounds = faceBounds, NativeFace = face });
-                            if (plate && Math.Abs(normal[1]) > Geometry.AxisCosine && face.GetArea() > supportArea)
+                            var breakFace = BreakFaceGeometry.FromAnalytic("plane", faceBounds, normal, area, 0, sourceIdentity);
+                            breakFace.SetComponentFrame(localBox, localNormal, matrix, component.Name2, bodyDirection);
+                            geometry.BreakFaces.Add(breakFace);
+                            geometry.Planes.Add(new PlaneGeometry { Origin = origin, Normal = normal, Area = area, ComponentKey = component.Name2, FaceBounds = faceBounds, NativeFace = face });
+                            if (plate && Math.Abs(normal[1]) > Geometry.AxisCosine && area > supportArea)
                             {
-                                supportArea = face.GetArea();
+                                supportArea = area;
                                 geometry.SupportPoint = origin;
                             }
                         }
@@ -115,12 +140,20 @@ namespace SemanticDrawings
                         {
                             var parameters = (double[])surface.CylinderParams;
                             var axis = Map(parameters.Skip(3).Take(3).ToArray(), matrix, true);
+                            var breakFace = BreakFaceGeometry.FromAnalytic("cylinder", faceBounds, axis, area, parameters[6], sourceIdentity);
+                            geometry.BreakFaces.Add(breakFace);
                             int direction = Geometry.Dominant(axis);
                             if (Math.Abs(axis[direction]) < Geometry.AxisCosine)
                             {
+                                geometry.BreakGeometryVerified = false;
                                 continue;
                             }
                             bool bore = face.FaceInSurfaceSense();
+                            if (breakFace.Kind != "cylinder" && BreakFaceGeometry.CylinderStrip(face, parameters.Skip(3).Take(3).ToArray()))
+                            {
+                                breakFace.SetCylinderStrip(Map(parameters.Take(3).ToArray(), matrix), parameters[6], bore);
+                            }
+                            breakFace.SetComponentFrame(localBox, null, matrix, component.Name2, bodyDirection);
                             rounded |= !bore && parameters[6] >= middleExtent * 0.4;
                             bool full = (face.GetEdges() as object[] ?? new object[0]).Cast<Edge>().Any(edge =>
                             {
@@ -133,16 +166,22 @@ namespace SemanticDrawings
                                 var last = edge.GetEndVertex() as Vertex;
                                 return first == null || last == null || Geometry.Distance((double[])first.GetPoint(), (double[])last.GetPoint()) < Geometry.ToleranceMetres;
                             });
-                            var faceBox = (double[])face.GetBox();
-                            var axialEnds = Enumerable.Range(0, 8).Select(index => Map(Enumerable.Range(0, 3).Select(coordinate => faceBox[coordinate + (((index >> coordinate) & 1) * 3)]).ToArray(), matrix)[direction]).ToArray();
-                            geometry.Cylinders.Add(new CylinderGeometry { Origin = Map(parameters.Take(3).ToArray(), matrix), Axis = axis, Direction = direction, Radius = parameters[6], Bore = bore, Area = face.GetArea(), FullCircle = full,
-                                Low = axialEnds.Min(), High = axialEnds.Max(), ComponentType = component.GetPathName().ToLowerInvariant() });
+                            geometry.Cylinders.Add(new CylinderGeometry { Origin = Map(parameters.Take(3).ToArray(), matrix), Axis = axis, Direction = direction, Radius = parameters[6], Bore = bore, Area = area, FullCircle = full,
+                                Low = faceBounds[direction], High = faceBounds[direction + 3], ComponentType = component.GetPathName().ToLowerInvariant() });
                         }
                         else if (surface.IsCone())
                         {
+                            geometry.BreakFaces.Add(BreakFaceGeometry.FromAnalytic("other", faceBounds, null, area, 0, sourceIdentity));
+                            geometry.BreakGeometryVerified = false;
                             rounded |= ((double[])surface.ConeParams2)[6] >= middleExtent * 0.3;
                         }
+                        else
+                        {
+                            geometry.BreakFaces.Add(BreakFaceGeometry.FromAnalytic("other", faceBounds, null, area, 0, sourceIdentity));
+                            geometry.BreakGeometryVerified = false;
+                        }
                     }
+                    BreakFaceGeometry.FinalizeExtrusion(geometry.BreakFaces.Skip(firstBreakFace), bodyDirection);
                     foreach (var plane in geometry.Planes.Skip(firstPlane))
                     {
                         plane.StructuralProfile = plate && !rounded;

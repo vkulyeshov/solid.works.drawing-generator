@@ -40,6 +40,8 @@ namespace SemanticDrawings
                     }
 
                     var components = ((AssemblyDoc)model).GetComponents(false) as object[];
+                    var geometry = Geometry.Read(model);
+                    File.WriteAllText(Path.Combine(output, "break-faces.json"), new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Serialize(new { geometry.Bounds, geometry.BreakGeometryVerified, geometry.BreakFaces }), Encoding.UTF8);
                     foreach (Component2 component in components ?? new object[0])
                     {
                         string path = component.GetPathName();

@@ -18,11 +18,12 @@ namespace SemanticDrawings
         public string ApiPath = "";
         public int TimeoutSeconds = DefaultTimeoutSeconds;
         public bool Pdf, RetryFailed, Reset, CompileOnly, CacheCheck, CacheWrite;
+        public bool ExportPdfOnly;
 
         public static LaunchOptions Parse(string[] arguments)
         {
             var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            var flags = new HashSet<string>(new[] { "pdf", "retryfailed", "reset", "compileonly", "cachecheck", "cachewrite" }, StringComparer.OrdinalIgnoreCase);
+            var flags = new HashSet<string>(new[] { "pdf", "retryfailed", "reset", "compileonly", "cachecheck", "cachewrite", "exportpdf" }, StringComparer.OrdinalIgnoreCase);
             var names = new HashSet<string>(new[] { "source", "input", "out", "templates", "paper", "filter", "designationpattern", "progress", "timeout", "api" }, StringComparer.OrdinalIgnoreCase);
             foreach (string argument in arguments)
             {
@@ -68,12 +69,21 @@ namespace SemanticDrawings
             options.CacheCheck = values.ContainsKey("cachecheck");
             options.CacheWrite = values.ContainsKey("cachewrite");
             options.ApiPath = read("api", "");
+            options.ExportPdfOnly = values.ContainsKey("exportpdf");
+            if (options.ExportPdfOnly && new[] { "paper", "templates", "filter", "designationpattern", "pdf", "retryfailed", "reset" }.Any(values.ContainsKey))
+            {
+                throw new ArgumentException("Drawing generation options cannot be used for PDF-only export.");
+            }
             if (!options.CompileOnly && !options.CacheCheck && !options.CacheWrite && string.IsNullOrWhiteSpace(options.InputPath))
             {
                 throw new ArgumentException("Input model or folder is required. Use /help.");
             }
             if (options.OutputDirectory.Length == 0)
             {
+                if (options.ExportPdfOnly && !options.CompileOnly && !options.CacheCheck && !options.CacheWrite)
+                {
+                    throw new ArgumentException("Output folder is required for PDF export. Use /out:FOLDER.");
+                }
                 options.OutputDirectory = Path.Combine(options.SourceDirectory, "build", "output_" + DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture));
             }
             if (options.TemplatesDirectory.Length == 0)
@@ -109,7 +119,8 @@ namespace SemanticDrawings
         public static string ComputeFingerprint(string sourceDirectory)
         {
             var files = Directory.GetFiles(Path.Combine(sourceDirectory, "modules"), "*.cs")
-                .Concat(new[] { Path.Combine(sourceDirectory, "launcher.vbs") }).OrderBy(path => path, StringComparer.OrdinalIgnoreCase);
+                .Concat(new[] { Path.Combine(sourceDirectory, "launcher.vbs"), Path.Combine(sourceDirectory, "export-pdf.vbs"),
+                    Path.Combine(sourceDirectory, "tools", "launcher-runtime.vbs") }).OrderBy(path => path, StringComparer.OrdinalIgnoreCase);
             string hashes = string.Concat(files.Select(Runner.Hash));
             using (var digest = SHA256.Create())
             {
@@ -147,6 +158,10 @@ namespace SemanticDrawings
                 if (Runner.ProgressFile.Length > 0)
                 {
                     Console.SetOut(TextWriter.Null);
+                }
+                if (options.ExportPdfOnly)
+                {
+                    return PdfExportRunner.Run(options.InputPath, options.OutputDirectory, options.TimeoutSeconds);
                 }
                 return Runner.Run(options.InputPath, options.OutputDirectory, options.TemplatesDirectory, options.Paper,
                     options.Filter, options.Pdf, options.RetryFailed, options.Reset, options.TimeoutSeconds, options.DesignationPattern);

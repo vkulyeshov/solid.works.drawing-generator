@@ -31,6 +31,7 @@ namespace SemanticDrawings
 
     public static class Runner
     {
+        public const string SessionMutexName = "Local\\SolidWorks.SemanticDrawings.Generation";
         public static string ProgressFile = "";
         public static string CodeFingerprint = "local-test";
         public static bool WriteProgressMirror(string path, string line)
@@ -49,6 +50,11 @@ namespace SemanticDrawings
         private const int SilentOpen = 1;
         private const int PartDocument = 1;
         private const int AssemblyDocument = 2;
+        private const int JobActive = 0;
+        private const int JobFinished = 1;
+        private const int JobTimedOut = 2;
+        private const int MillisecondsPerSecond = 1000;
+        private const int HeartbeatMilliseconds = 15000;
         private static readonly JavaScriptSerializer Json = new JavaScriptSerializer
         {
             MaxJsonLength = int.MaxValue
@@ -139,7 +145,12 @@ namespace SemanticDrawings
 
         public static int Run(string input, string output, string templateDirectory, string paper, string filter, bool exportPdf, bool retryFailed, bool reset, int timeoutSeconds, string designationPattern = ModelNaming.DefaultPattern)
         {
-            using (var gate = new Mutex(false, "Local\\SolidWorks.SemanticDrawings.Generation"))
+            return WithExclusiveSession(() => RunCore(input, output, templateDirectory, paper, filter, exportPdf, retryFailed, reset, timeoutSeconds, designationPattern));
+        }
+
+        public static int WithExclusiveSession(Func<int> work)
+        {
+            using (var gate = new Mutex(false, SessionMutexName))
             {
                 bool acquired = false;
                 try
@@ -158,7 +169,7 @@ namespace SemanticDrawings
                         throw new InvalidOperationException("Another semantic generator is already running. Wait for it to finish.");
                     }
 
-                    return RunCore(input, output, templateDirectory, paper, filter, exportPdf, retryFailed, reset, timeoutSeconds, designationPattern);
+                    return work();
                 }
                 finally
                 {
@@ -338,6 +349,13 @@ namespace SemanticDrawings
                     throw new InvalidOperationException("No models match the input and filter.");
                 }
 
+                Action<JobState> reportJob = completedJob =>
+                {
+                    Save(checkpoint, state);
+                    int handled = selected.Count(item => item.Status == "DONE" || item.Status == "FAILED" || item.Status == "SKIPPED");
+                    log("[" + (100 * handled / Math.Max(1, selected.Length)) + "% " + handled + "/" + selected.Length + "] " + completedJob.Status + " " + completedJob.Model);
+                };
+
                 foreach (var job in selected)
                 {
                     bool artifactsMissing = job.Status == "DONE" && (job.Result == null || !File.Exists(job.Result.Drawing) || (exportPdf && !File.Exists(job.Result.Pdf)));
@@ -381,6 +399,21 @@ namespace SemanticDrawings
                         continue;
                     }
 
+                    try
+                    {
+                        WorkingModelAccess.RequireFileWriteAccess(Path.Combine(models, job.Model));
+                    }
+                    catch (IOException error)
+                    {
+                        job.Status = "FAILED";
+                        job.Result = null;
+                        job.Error = error.Message;
+                        job.ElapsedSeconds = 0;
+                        log("FAIL " + job.Model + " | " + job.Error);
+                        reportJob(job);
+                        continue;
+                    }
+
                     if (host == null || !host.Alive)
                     {
                         if (host != null)
@@ -400,35 +433,45 @@ namespace SemanticDrawings
                     log("JOB " + job.Model);
                     ModelDoc2 model = null;
                     var clock = Stopwatch.StartNew();
-                    bool timedOut = false;
+                    int phase = JobActive;
                     NativeHost ownedHost = host;
                     using (var timeout = new Timer(ignored =>
                     {
-                        timedOut = true;
-                        ownedHost.Abort();
-                    }, null, timeoutSeconds * 1000, Timeout.Infinite))
+                        if (Interlocked.CompareExchange(ref phase, JobTimedOut, JobActive) == JobActive)
+                        {
+                            ownedHost.Abort();
+                        }
+                    }, null, timeoutSeconds * MillisecondsPerSecond, Timeout.Infinite))
                     {
                         using (var heartbeat = new Timer(ignored =>
                         {
-                            if (clock.Elapsed.TotalSeconds >= timeoutSeconds && !timedOut)
+                            if (Volatile.Read(ref phase) != JobActive)
                             {
-                                timedOut = true;
+                                return;
+                            }
+                            if (clock.Elapsed.TotalSeconds >= timeoutSeconds
+                                && Interlocked.CompareExchange(ref phase, JobTimedOut, JobActive) == JobActive)
+                            {
                                 ownedHost.Abort();
                             }
 
                             log("[running " + clock.Elapsed.TotalSeconds.ToString("0", CultureInfo.InvariantCulture) + "s] " + job.Model);
-                        }, null, 15000, 15000))
+                        }, null, HeartbeatMilliseconds, HeartbeatMilliseconds))
                         {
                             try
                             {
                                 int error = 0, warning = 0;
                                 string path = Path.Combine(models, job.Model);
+                                log("STAGE opening model");
                                 model = host.Application.OpenDoc6(path, Path.GetExtension(path).Equals(".sldasm", StringComparison.OrdinalIgnoreCase) ? AssemblyDocument : PartDocument, SilentOpen, "", ref error, ref warning) as ModelDoc2;
                                 if (model == null)
                                 {
                                     throw new InvalidOperationException("Cannot open model: " + error);
                                 }
 
+                                WorkingModelAccess.RequireDocumentWriteAccess(model, path, log);
+
+                                log("STAGE activating model");
                                 model.Visible = true;
                                 host.Application.ActivateDoc3(model.GetTitle(), false, 0, ref error);
                                 StandardProduct[] missingProducts = new StandardProduct[0];
@@ -492,21 +535,18 @@ namespace SemanticDrawings
                             catch (Exception ex)
                             {
                                 job.Status = "FAILED";
-                                job.Error = timedOut ? "TIMEOUT after " + timeoutSeconds + " seconds" : ex.ToString();
+                                job.Error = Volatile.Read(ref phase) == JobTimedOut ? "TIMEOUT after " + timeoutSeconds + " seconds" : ex.ToString();
                                 log("FAIL " + job.Model + " | " + job.Error);
                             }
                             finally
                             {
-                                if (model != null && host.Alive)
+                                Interlocked.CompareExchange(ref phase, JobFinished, JobActive);
+                                job.ElapsedSeconds = clock.Elapsed.TotalSeconds;
+                                Save(checkpoint, state);
+                                if (ownedHost.Alive)
                                 {
-                                    try
-                                    {
-                                        host.Application.CloseAllDocuments(true);
-                                    }
-                                    catch (Exception ex)
-                                    {
-                                        log("WARN model cleanup: " + ex.Message);
-                                    }
+                                    log("STAGE closing owned documents");
+                                    ownedHost.CloseOwnedDocuments(log);
                                 }
                             }
                         }
@@ -514,9 +554,7 @@ namespace SemanticDrawings
 
                     job.ElapsedSeconds = clock.Elapsed.TotalSeconds;
                     log("TIMING " + job.Model + " | " + job.ElapsedSeconds.ToString("0.0", CultureInfo.InvariantCulture) + " seconds");
-                    Save(checkpoint, state);
-                    int handled = selected.Count(item => item.Status == "DONE" || item.Status == "FAILED" || item.Status == "SKIPPED");
-                    log("[" + (100 * handled / Math.Max(1, selected.Length)) + "% " + handled + "/" + selected.Length + "] " + job.Status + " " + job.Model);
+                    reportJob(job);
                 }
             }
             finally

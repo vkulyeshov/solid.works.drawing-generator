@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 
 namespace SemanticDrawings
@@ -66,6 +67,39 @@ namespace SemanticDrawings
 
     public static class SheetPlan
     {
+        public static readonly double[] StandardScales = { 10, 5, 4, 2.5, 2, 1, 0.5, 0.4, 0.25, 0.2, 0.1, 0.05 };
+        private const double RotationFitGain = 1.20;
+
+        public static int BroadAssemblyFaceAxis(PartGeometry geometry)
+        {
+            return Enumerable.Range(0, 3).OrderBy(axis => geometry.Extent(axis)).First();
+        }
+
+        public static string SectionCaption(string caption, double viewScale, double sheetScale, bool rotated)
+        {
+            if (Math.Abs(viewScale - sheetScale) > Geometry.ToleranceMetres)
+            {
+                string ratio = viewScale >= 1 ? viewScale.ToString("0.###", CultureInfo.InvariantCulture) + ":1"
+                    : "1:" + (1 / viewScale).ToString("0.###", CultureInfo.InvariantCulture);
+                string nativeText = new string(caption.Where(character => !char.IsWhiteSpace(character)).ToArray());
+                if (!nativeText.Contains(ratio))
+                {
+                    caption += " (" + ratio + ")";
+                }
+            }
+            if (rotated)
+            {
+                caption += ", повернуто на 90°";
+            }
+            return caption;
+        }
+
+        public static bool QuarterTurnImprovesFit(double width, double height, double availableWidth, double availableHeight)
+        {
+            double normal = Math.Min(availableWidth / Math.Max(Geometry.ToleranceMetres, width), availableHeight / Math.Max(Geometry.ToleranceMetres, height));
+            double turned = Math.Min(availableWidth / Math.Max(Geometry.ToleranceMetres, height), availableHeight / Math.Max(Geometry.ToleranceMetres, width));
+            return turned > normal * RotationFitGain;
+        }
         private const double BlockSearchStep = 0.008;
         public const double FrameBottom = 0.009;
         private const double TitleBlockWidth = 0.185;
@@ -81,6 +115,13 @@ namespace SemanticDrawings
         {
             return bounds[0] >= 0.023 && bounds[2] <= width - 0.007
                 && bounds[1] >= BottomLimit(width, bounds[2]) && bounds[3] <= height - 0.007;
+        }
+
+        public static bool StrokeInsideFrame(double[] line, double width, double height)
+        {
+            return InsideFrame(new[] { line[0], line[1], line[0], line[1] }, width, height)
+                && InsideFrame(new[] { line[2], line[3], line[2], line[3] }, width, height)
+                && !NativeLayout.SegmentHits(line, new[] { width - TitleBlockWidth - TitleBlockGap, 0, width, TitleBlockTop });
         }
 
         public static double[] FitViewCenter(double x, double y, double[] bounds, double width, double height)

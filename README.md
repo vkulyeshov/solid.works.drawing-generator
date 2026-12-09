@@ -9,12 +9,14 @@ Human drawings are reference material for development; they are not runtime inpu
 - Windows with an installed, licensed SolidWorks desktop application and its API interop assemblies.
 - Windows Script Host (`cscript.exe`).
 - .NET Framework 4.x with its C# compiler (`csc.exe`). Visual Studio and the .NET SDK are not required.
-- The supplied native drawing templates in `templates`.
+- The supplied native drawing templates in `templates` for drawing generation.
 - The GOST Type BU font for the intended appearance.
 
-The VBScript launcher runs an x64 executable built from `modules`, using the typed SolidWorks API. No PowerShell, VBA macro or Python is used in the generation path. The compiled executable, API assembly copy and content signature are kept in ignored `build\runtime`. Unchanged sources reuse this executable. A change to a C# module, the launcher, the installed API assembly or the cached binary invalidates the signature and triggers compilation with the .NET Framework compiler. Timestamps alone are not used. A compilation failure stops the launch instead of running an older executable.
+The VBScript entry points `launcher.vbs` and `export-pdf.vbs` share `tools\launcher-runtime.vbs` and run one x64 executable built from `modules`, using the typed SolidWorks API. Keep these scripts and the modules together. No PowerShell, VBA macro or Python is used in the generation or PDF export path. The compiled executable, API assembly copy and content signature are kept in ignored `build\runtime`. Unchanged sources reuse this executable. A change to a C# module, either entry script, the shared launcher runtime, the installed API assembly or the cached binary invalidates the signature and triggers compilation with the .NET Framework compiler. Timestamps alone are not used. A compilation failure stops the launch instead of running an older executable.
 
 Compiler work files and each run's progress mirror live in a unique `%TEMP%\SemanticDrawings_*` folder, which the launcher removes after completion or a handled failure. If the cache is busy or not writable, the newly compiled temporary executable is used for that run. No separate build command is needed. `/compileonly` prepares or verifies the cached executable without opening SolidWorks. Removing `build\runtime` forces compilation on the next launch. If the launcher is forcibly terminated, its temporary folder may remain.
+
+Progress output is best-effort and is written in bounded chunks. A locked progress file or a failed console write does not stop the launcher from waiting for its executable. The executable's exit code and durable generation log remain authoritative.
 
 PowerShell 5.1 is used only by optional development tests, reference-inspection and audit tools.
 
@@ -51,6 +53,33 @@ Options:
 
 Relative paths resolve against the working directory. Keep the entire output folder when moving results: drawing references point to its `Models` folder.
 
+## Export existing drawings to PDF
+
+Export saved `.SLDDRW` files from an input folder into one flat PDF collection:
+
+```bat
+cscript //nologo export-pdf.vbs /input:"build\ladder-a3\Drawings" /out:"build\pdf-collection"
+```
+
+Each drawing produces one PDF containing all its sheets, preserving its annotations, scales and layer colours. Drawings are opened read-only in a separate owned SolidWorks session; their hashes are checked after export. The exporter uses the same PDF export implementation as drawing generation.
+
+Subfolders are always included and existing PDFs are always replaced after successful export. A destination nested inside the input is excluded from collection.
+
+| Option | Meaning |
+| --- | --- |
+| `/input:FOLDER` | Required folder containing existing `.SLDDRW` files. Numeric designation filtering does not apply. |
+| `/out:FOLDER` | Required destination for the collected PDFs, log and report. |
+| `/timeout:SECONDS` | Per-drawing limit after SolidWorks startup; default 600, allowed 30–3600. A timed-out owned CAD process is replaced for the next drawing. |
+| `/compileonly` | Prepare or verify the shared executable without opening SolidWorks. |
+
+```bat
+cscript //nologo export-pdf.vbs /input:"PATH\Drawings" /out:"PATH\PDF" /timeout:120
+```
+
+Ordinary output names match drawing basenames. Equal basenames from different subfolders receive deterministic `__<12-character hash>` suffixes so every drawing has its own PDF in the collection. The report records the exact mapping. SolidWorks `~$` lock files are ignored.
+
+Progress is printed during the run and appended to `pdf-export.log`. `pdf-export-results.json` records the latest file statuses, output paths, warning flags and timings. Individual failures are logged and processing continues. Every run refreshes the complete collection. Exit code 0 means success, 1 means a launch/configuration failure, and 2 means one or more drawing exports failed. PDFs are published only after a successful temporary export, preserving an earlier PDF if its replacement fails. An empty input does not start SolidWorks. PDF export and drawing generation share the same single-run mutex.
+
 ## Output and recovery
 
 - `Models`: writable model copies with references redirected to available copies.
@@ -59,6 +88,7 @@ Relative paths resolve against the working directory. Keep the entire output fol
 - `Formats`: local sheet formats extracted from the selected templates, so drawings do not depend on obsolete format paths embedded in a template.
 - `generation.log`: progress, missing references, selected formats, dimension checks and failures.
 - `generation-state.json`: persistent job status and measurement provenance.
+- `Diagnostics`: analytic face inventories for reviewing long-view omission plans without reopening SolidWorks.
 
 Original files are hashed before and after a run. Source models are never saved. Missing geometry is logged and omitted; it is not fabricated. Different source files with the same filename are rejected because a flat snapshot cannot distinguish them safely. SolidWorks `~$` lock files are ignored.
 
@@ -74,6 +104,10 @@ This filename convention is a project classification rule, not geometric detecti
 
 Run the same command again to resume incomplete work. Completed drawings are skipped. Failed jobs remain failed until `/retryfailed` is supplied. A timeout terminates only the SolidWorks process started by this generator; the next job starts a replacement. There is no automatic rerun after the queue has finished.
 
+Before starting a drawing job, the generator probes write access to its output `Models` copy. A locked or read-only copy is marked `FAILED` immediately, with its exact path, without starting SolidWorks for that job. An opened document's native read-only state is also checked before geometry analysis; write access is restored only when SolidWorks permits it. An output copy being edited in another session is never forcibly unlocked or replaced. Close that output copy and resume with `/retryfailed`; already completed drawings are preserved.
+
+Job status is checkpointed before document cleanup. Closing owned documents has a separate five-second watchdog, including after generation errors. A blocked close terminates only the generator's dedicated SolidWorks process, and the next queued job gets a replacement process. The generation heartbeat stops when execution ends; cleanup has its own `STAGE` and `TIMING` entries. PDF-only export uses the same bounded cleanup.
+
 The generator owns one SolidWorks process and handles one model at a time. A named mutex prevents concurrent runs of this generator. It does not attach to or close a user's existing SolidWorks session. SolidWorks still runs as a desktop application; its frame is moved offscreen during generation and its original position is restored on shutdown. This is not a Windows service or a truly headless CAD engine.
 
 Use a fresh output folder after changing generator code. A checkpoint is a snapshot of a run, not a migration mechanism for drawings produced by earlier algorithms.
@@ -82,9 +116,19 @@ Use a fresh output folder after changing generator code. A checkpoint is a snaps
 
 Automatic paper selection starts with A4. On a layout failure it first retries a smaller standard view scale on the same sheet, subject to the family's minimum readable scale, then tries A3, A2 and A1. The annotation search includes free lanes beyond the initial automatic text position. Hole-pattern pitch labels do not repeat hole counts; repeated tooth pockets use a compact count prefix. Section markers reserve separate measured arrow and text envelopes instead of one oversized rectangle.
 
+Long plate and solid-profile views can use the full sheet width with their linked projection below, retaining the minimum readable main-view scale during automatic paper selection. Full assembly sections are fitted to their own lower panel and may be rotated by 90 degrees or use a separately identified scale; the material and geometry behind the cutting plane remain present.
+
+Before enlarging the sheet because a linked projection exceeds its initial panel, the generator searches the remaining usable sheet area, including the area left of the title block. The projection keeps its parent's scale and break intervals. Exact linear references first use native entities, then sketch reference lines. If SolidWorks rejects a line dimension, the generator retries using its two native sketch endpoints. Native measurement values are still checked against analytic geometry. Frame and title-block clearance checks cover dimension strokes as well as text; saved-file audits repeat the stroke check independently.
+
+The log separates model opening, activation, manufacturing-property reading and geometry reading. `TIMING manufacturing data` and `TIMING model geometry` identify analysis delays independently of drawing creation. During geometry reading, the owned SolidWorks session temporarily enables `CommandInProgress` to reduce updates between out-of-process API calls; its previous state is restored even if analysis fails.
+
+When a long view does not fit at a readable scale, the generator searches for constant-section intervals or verified runs of translated, equally spaced faces. Native SolidWorks breaks can shorten multiple runs separately, preserving their first and last elements, unique joints, bends and ends. Repetition is identified from geometry rather than filenames; a Ukrainian callout records the count and pitch of omitted repeated elements. Unclassified surfaces are protected locally. If the retained geometry still does not fit, normal scale and sheet selection continues; a fixed `/paper:A3` reports a capacity failure instead of switching to A1. Overall dimensions retain their true model values, linked views use the same physical intervals, and annotation positions follow all breaks. The log records `BREAK` with omitted lengths; the checkpoint records each interval in `BrokenViews` for saved-file audits. The planner reuses the existing analytic face inventory. Unmodified component copies may share source-face identity; assembly-modified bodies retain instance-specific identities.
+
 Gear section planes use actual repeated tooth geometry near the top or bottom of the main view. This keeps section markers clear of central across-flats dimension witness lines. Pocket-centre pitch and root circles are separate geometry-derived measurements. Circular bores with opposing flats receive both the circular diameter and the distance between flats. Confirmed plate symmetry and slot axes are drawn explicitly.
 
 Assembly planning reads transformed component faces, cylinders and structural profiles. A broad horizontal support plate determines upright presentation when one is available. Axial mechanisms use an end view, a full longitudinal native section and a linked plan projection. Other assemblies retain orthographic views, a full section and an isometric view. Compact assemblies up to 180 mm retain a minimum 1:1 main-view scale; larger mechanisms use the normal bounded scale and paper selection.
+
+Long non-axial assemblies use their broad longitudinal face as the main view. The checkpoint records the physical up axis and sign for isometric-camera checks, so choosing a plan view does not create a false orientation error.
 
 Assembly dimensions include overall envelopes, structural clearances, support width, thickness and projection below the mounting plane, mounting-slot width, straight length and centre spacing, supplied thread designations, and identifiable coaxial mating diameters. Equal values on different features, such as slot width and support projection, remain separate dimensions. Repeating an overall size on another useful assembly projection is allowed; identical spans are still deduplicated within each view. Tooth-pocket centre circles require a regular pattern inside the component's physical outer envelope, so exterior flank construction circles cannot be mistaken for the pitch circle. These nominal geometric measurements do not establish a tolerance class or weld specification.
 
@@ -164,6 +208,14 @@ This is a geometry and layout generator, not an automatic manufacturing-approval
 
 ## Development checks
 
+Long-view planning can be replayed from a saved analytic inventory without starting SolidWorks:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\review-break-plan.ps1 -InventoryPath "build\example\Diagnostics\Example.break-geometry.json" -Axis 2 -RequiredReduction 0.5 -GapInModel 0.032
+```
+
+Axes are 0=X, 1=Y and 2=Z. Reduction and gap are in model metres; the model gap equals the 8 mm paper gap divided by the intended view ratio. This tool reviews geometry only; it does not create or alter a drawing.
+
 Compile without starting SolidWorks:
 
 ```bat
@@ -182,6 +234,14 @@ Test the actual VBS launcher, including compilation, Unicode paths, argument for
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\launcher-tests.ps1
 ```
 
+Exercise PDF collection through `export-pdf.vbs` with existing part and assembly drawings. The native test creates a temporary multi-sheet copy and checks automatic recursion and replacement, duplicate basenames, continuation after a bad drawing and source hashes:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\native-pdf-export.ps1 -PartDrawing "PATH\Part.SLDDRW" -AssemblyDrawing "PATH\Assembly.SLDDRW" -OutputDirectory build\pdf-export-tests
+```
+
+Its `native-test-summary.json` records expected PDF page counts for independent PDF inspection. Native fixtures live under the system temporary directory; collected PDFs remain under the selected output directory.
+
 These launcher checks do not start SolidWorks. Their fixtures are created under `%TEMP%` and removed after the run.
 
 They do not cover native drawing creation or assembly BOM insertion. To test parts and assemblies through the actual VBS launcher and compiled executable, run explicit native cases:
@@ -191,6 +251,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\native-launcher.ps1 -I
 ```
 
 This starts SolidWorks and generates only the selected model in each case. Reopen each case with `tools\audit-drawings.ps1` to verify the saved drawing. Direct in-process tests alone do not cover resource-path differences in the compiled launcher.
+
+Test native shortening on a generated 1200 mm constant-section bar, including its linked projection, saved breaks and true overall dimension:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\native-breaks.ps1 -OutputDirectory build\break-case
+```
+
+The fixture model is created in the selected test output directory; no supplied model is edited.
 
 Development tools in `tools` inspect copied human drawings, build large-format templates, compare dimension coverage and render review PDFs. Python is needed only for `compare_references.py` and `render_review.py`; rendering additionally uses `pypdfium2` and Pillow. Keep all reports, extracted model data, previews and proof exports outside this source folder or under ignored `build`.
 

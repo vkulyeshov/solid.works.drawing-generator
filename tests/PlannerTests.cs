@@ -423,9 +423,15 @@ public static class PlannerTests
     public static int Run()
     {
         LauncherOptions();
+        NativeShutdownDeadline();
+        WorkingCopyWriteAccess();
+        DocumentCleanupDeadline();
+        LockedWorkingCopyQueue();
         InstalledBomResources();
         FlatBoreCompleteness();
         FreeSheetPlanning();
+        SafeViewBreaks();
+        PdfExportPlanning();
         SlotDimensions();
         VirtualCorners();
         AxialFlats();
@@ -439,6 +445,332 @@ public static class PlannerTests
         ProjectedAxisPlacement();
         Console.WriteLine("Passed " + checks + " geometry and layout checks. SolidWorks was not started.");
         return checks;
+    }
+
+    private static void NativeShutdownDeadline()
+    {
+        string executable = System.IO.Path.Combine(System.Environment.GetFolderPath(System.Environment.SpecialFolder.System), "WindowsPowerShell", "v1.0", "powershell.exe");
+        using (var child = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(executable,
+            "-NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 60\"")
+            { UseShellExecute = false, CreateNoWindow = true, WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden }))
+        {
+            try
+            {
+                var elapsed = System.Diagnostics.Stopwatch.StartNew();
+                NativeHost.StopOwnedProcess(child, delegate { child.WaitForExit(); }, 100);
+                Check(child.HasExited, "A blocked graceful shutdown cannot leave the test-owned child running.");
+                Check(elapsed.Elapsed.TotalSeconds < 5, "The independent process deadline interrupts a shutdown request waiting on the child.");
+            }
+            finally
+            {
+                if (!child.HasExited)
+                {
+                    child.Kill();
+                }
+            }
+        }
+    }
+
+    private static void WorkingCopyWriteAccess()
+    {
+        string folder = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "SemanticWriteAccess_" + Guid.NewGuid().ToString("N"));
+        System.IO.Directory.CreateDirectory(folder);
+        string path = System.IO.Path.Combine(folder, "01.000_Test.SLDPRT");
+        try
+        {
+            System.IO.File.WriteAllText(path, "Access probe must not change these bytes.");
+            string hash = Runner.Hash(path);
+            WorkingModelAccess.RequireFileWriteAccess(path);
+            Check(Runner.Hash(path) == hash, "Checking working-copy access does not alter the file.");
+            using (System.IO.File.Open(path, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.Read))
+            {
+                bool rejected = false;
+                try
+                {
+                    WorkingModelAccess.RequireFileWriteAccess(path);
+                }
+                catch (System.IO.IOException error)
+                {
+                    rejected = error.Message.Contains(path) && error.Message.Contains("locked or not writable");
+                }
+                Check(rejected, "A model locked by another session fails the access probe with its exact path.");
+            }
+            WorkingModelAccess.RequireFileWriteAccess(path);
+            System.IO.File.SetAttributes(path, System.IO.FileAttributes.ReadOnly);
+            bool readOnlyRejected = false;
+            try
+            {
+                WorkingModelAccess.RequireFileWriteAccess(path);
+            }
+            catch (System.IO.IOException)
+            {
+                readOnlyRejected = true;
+            }
+            Check(readOnlyRejected && (System.IO.File.GetAttributes(path) & System.IO.FileAttributes.ReadOnly) != 0,
+                "A read-only model is reported without silently changing its file attributes.");
+        }
+        finally
+        {
+            System.IO.File.SetAttributes(path, System.IO.FileAttributes.Normal);
+            System.IO.Directory.Delete(folder, true);
+        }
+    }
+
+    private static void DocumentCleanupDeadline()
+    {
+        int aborts = 0;
+        Check(NativeHost.RunBoundedCleanup(delegate { }, delegate { aborts++; }, 100) && aborts == 0,
+            "Successful document cleanup cancels its independent watchdog.");
+        using (var released = new System.Threading.ManualResetEvent(false))
+        {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            bool completed = NativeHost.RunBoundedCleanup(delegate { released.WaitOne(); }, delegate
+            {
+                System.Threading.Interlocked.Increment(ref aborts);
+                released.Set();
+            }, 100);
+            Check(!completed && aborts == 1 && clock.Elapsed.TotalSeconds < 5,
+                "A blocked cleanup invokes recovery at its own deadline instead of waiting for the job timeout.");
+        }
+        bool failurePreserved = false;
+        try
+        {
+            NativeHost.RunBoundedCleanup(delegate { throw new InvalidOperationException("Cleanup fixture failure"); }, delegate { aborts++; }, 100);
+        }
+        catch (InvalidOperationException error)
+        {
+            failurePreserved = error.Message == "Cleanup fixture failure";
+        }
+        Check(failurePreserved && aborts == 1, "A failed cleanup preserves its error and joins its watchdog before the next job.");
+    }
+
+    private static void LockedWorkingCopyQueue()
+    {
+        string temporaryRoot = System.IO.Path.GetFullPath(System.IO.Path.GetTempPath()).TrimEnd('\\') + "\\";
+        string folder = System.IO.Path.GetFullPath(System.IO.Path.Combine(temporaryRoot, "SemanticLockedQueue_" + Guid.NewGuid().ToString("N")));
+        string input = System.IO.Path.Combine(folder, "Input");
+        string output = System.IO.Path.Combine(folder, "Output");
+        string models = System.IO.Path.Combine(output, "Models");
+        System.IO.Directory.CreateDirectory(input);
+        System.IO.Directory.CreateDirectory(models);
+        string name = "01.000_Locked.SLDPRT";
+        string ownedPath = System.IO.Path.Combine(models, name);
+        try
+        {
+            System.IO.File.WriteAllText(System.IO.Path.Combine(input, name), "A locked fixture must be rejected before CAD starts.");
+            System.IO.File.Copy(System.IO.Path.Combine(input, name), ownedPath);
+            System.IO.File.WriteAllText(System.IO.Path.Combine(input, "Bearing.SLDPRT"), "Standard product queue fixture.");
+            int result;
+            using (System.IO.File.Open(ownedPath, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.Read))
+            {
+                result = Runner.Run(input, output, folder, "A4", "", false, false, false, 30);
+            }
+            var json = new System.Web.Script.Serialization.JavaScriptSerializer();
+            var state = json.Deserialize<RunState>(System.IO.File.ReadAllText(System.IO.Path.Combine(output, "generation-state.json")));
+            Check(result == 2 && state.Jobs[name].Status == "FAILED" && state.Jobs[name].Error.Contains(ownedPath),
+                "A locked working copy is checkpointed immediately as a per-job failure.");
+            Check(state.Jobs["Bearing.SLDPRT"].Status == "SKIPPED", "A blocked model does not prevent the next queue entry from being processed.");
+            Check(!System.IO.File.ReadAllText(System.IO.Path.Combine(output, "generation.log")).Contains("starting dedicated SolidWorks"),
+                "An access failure does not start a CAD process or wait for its cleanup.");
+        }
+        finally
+        {
+            if (folder.StartsWith(temporaryRoot, StringComparison.OrdinalIgnoreCase) && System.IO.Path.GetFileName(folder).StartsWith("SemanticLockedQueue_"))
+            {
+                System.IO.Directory.Delete(folder, true);
+            }
+        }
+    }
+
+    private static void PdfExportPlanning()
+    {
+        string temporary = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "SemanticPdfTests_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            string input = System.IO.Path.Combine(temporary, "drawings");
+            string output = System.IO.Path.Combine(input, "collected");
+            foreach (string folder in new[] { input, output, System.IO.Path.Combine(input, "a"), System.IO.Path.Combine(input, "b") })
+            {
+                System.IO.Directory.CreateDirectory(folder);
+            }
+            foreach (string relative in new[] { "plain name.SLDDRW", "~$locked.SLDDRW", "a\\same.slddrw", "b\\same.SLDDRW", "collected\\old.SLDDRW", "model.SLDPRT" })
+            {
+                System.IO.File.WriteAllText(System.IO.Path.Combine(input, relative), "fixture");
+            }
+            var jobs = PdfExportRunner.Plan(input, output);
+            Check(jobs.Count == 3 && jobs.Any(job => System.IO.Path.GetFileName(job.Pdf) == "plain name.pdf"),
+                "PDF collection includes drawings without numeric designations and excludes lock files and its nested destination.");
+            var duplicates = jobs.Where(job => System.IO.Path.GetFileNameWithoutExtension(job.Drawing) == "same").ToArray();
+            Check(duplicates.Length == 2 && duplicates[0].Pdf != duplicates[1].Pdf && duplicates.All(job => System.IO.Path.GetFileName(job.Pdf).StartsWith("same__", StringComparison.Ordinal)),
+                "Equal drawing basenames receive distinct deterministic names in a flat PDF collection.");
+            Check(jobs.Any(job => job.RelativePath.Contains("\\")), "PDF export always includes drawing subfolders.");
+            Check(PdfExportRunner.Plan(input, output).Select(job => job.Pdf).SequenceEqual(jobs.Select(job => job.Pdf)),
+                "Planning the same recursive export keeps the destination mapping stable.");
+            string pdf = System.IO.Path.Combine(output, "fixture.pdf");
+            System.IO.File.WriteAllText(pdf, "%PDF-1.7\nfixture");
+            Check(PdfExport.IsPdf(pdf) && !PdfExport.IsPdf(System.IO.Path.Combine(input, "plain name.SLDDRW")),
+                "Existing export checks distinguish a PDF header from an unrelated or incomplete output.");
+            var options = LaunchOptions.Parse(new[] { "/exportpdf", "/input:" + input, "/out:" + output, "/timeout:60" });
+            Check(options.ExportPdfOnly && options.TimeoutSeconds == 60,
+                "PDF-only options reach the shared runtime without enabling drawing generation.");
+            int rejected = 0;
+            foreach (var arguments in new[] { new[] { "/exportpdf", "/input:" + input }, new[] { "/exportpdf", "/input:" + input, "/out:" + output, "/recursive" }, new[] { "/exportpdf", "/input:" + input, "/out:" + output, "/overwrite" }, new[] { "/exportpdf", "/input:" + input, "/out:" + output, "/paper:A4" } })
+            {
+                try
+                {
+                    LaunchOptions.Parse(arguments);
+                }
+                catch (ArgumentException)
+                {
+                    rejected++;
+                }
+            }
+            Check(rejected == 4, "Missing PDF destinations, removed switches and mixed generation/export flags are rejected before CAD starts.");
+        }
+        finally
+        {
+            if (System.IO.Directory.Exists(temporary))
+            {
+                string tempRoot = System.IO.Path.GetFullPath(System.IO.Path.GetTempPath()).TrimEnd(System.IO.Path.DirectorySeparatorChar) + System.IO.Path.DirectorySeparatorChar;
+                if (!System.IO.Path.GetFullPath(temporary).StartsWith(tempRoot, StringComparison.OrdinalIgnoreCase)
+                    || !System.IO.Path.GetFileName(temporary).StartsWith("SemanticPdfTests_", StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException("Unsafe PDF test cleanup path.");
+                }
+                System.IO.Directory.Delete(temporary, true);
+            }
+        }
+    }
+
+    private static void SafeViewBreaks()
+    {
+        var bar = new PartGeometry { Family = "plate", Bounds = new[] { 0.0, 0.0, 0.0, 1.2, 0.020, 0.010 } };
+        bar.Planes.Add(new PlaneGeometry { Normal = new[] { 0.0, 0.0, 1.0 }, FaceBounds = (double[])bar.Bounds.Clone() });
+        bar.Edges.Add(new EdgeGeometry { Kind = "line", A = new double[3], B = new[] { 1.2, 0.0, 0.0 } });
+        var plan = BreakPlanner.Find(bar, 0, 0.8);
+        Check(plan != null && plan.Low >= 0.010 && plan.High <= 1.190 && plan.High - plan.Low >= 0.8,
+            "An empty straight interval can shorten a long bar while retaining both ends and true model length.");
+        bar.Cylinders.Add(new CylinderGeometry { Direction = 2, Origin = new[] { 0.6, 0.01, 0.0 }, Radius = 0.005 });
+        Check(BreakPlanner.Find(bar, 0, 0.8) == null, "A central bore cannot be hidden to force a long view onto a small sheet.");
+        plan = BreakPlanner.Find(bar, 0, 0.3);
+        Check(plan != null && (plan.High <= 0.585 + Geometry.ToleranceMetres || plan.Low >= 0.615 - Geometry.ToleranceMetres), "A break stays outside the complete bore and its protected margins.");
+        bar.Planes.Add(new PlaneGeometry { Normal = new[] { 0.1, 0.0, 0.995 }, FaceBounds = (double[])bar.Bounds.Clone() });
+        Check(BreakPlanner.Find(bar, 0, 0.1) == null, "A longitudinal taper is not treated as a constant section.");
+        bar.Planes.RemoveAt(1);
+        bar.BreakGeometryVerified = false;
+        Check(BreakPlanner.Find(bar, 0, 0.1) == null, "Unanalysed curved geometry disables omission rather than hiding unknown features.");
+        var repeated = new PartGeometry { Family = "assembly", Bounds = new[] { 0.0, 0.0, 0.0, 2.8, 0.3, 0.1 } };
+        repeated.BreakFaces.Add(new BreakFaceGeometry { Kind = "plane", Bounds = (double[])repeated.Bounds.Clone(), Normal = new[] { 0.0, 0.0, 1.0 }, Shape = "rail" });
+        foreach (double position in new[] { 0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 1.6, 1.8, 2.0, 2.2, 2.4, 2.6 })
+        {
+            repeated.BreakFaces.Add(new BreakFaceGeometry { Kind = "plane", Bounds = new[] { position, 0.0, 0.0, position + 0.01, 0.3, 0.1 },
+                Normal = new[] { 1.0, 0.0, 0.0 }, Shape = "rung", Area = 0.03 });
+        }
+        repeated.BreakFaces.Add(new BreakFaceGeometry { Kind = "other", Bounds = new[] { 1.3, 0.0, 0.0, 1.5, 0.3, 0.1 }, Shape = "hinge" });
+        plan = BreakPlanner.Find(repeated, 0, 1.5, 0.032);
+        Check(plan != null && plan.Ranges.Count() == 2 && plan.Repetitions.Count == 2,
+            "Two periodic runs can be shortened separately while preserving the central joint.");
+        Check(plan.Ranges.All(range => range[1] <= 1.3 || range[0] >= 1.5),
+            "The unique hinge stays outside every omission interval even when its surface is not classified.");
+        Check(plan.Repetitions.All(pattern => pattern.Count == 6 && Math.Abs(pattern.Pitch - 0.2) < Geometry.ToleranceMetres),
+            "Repeated-element counts and pitch come from translated face geometry.");
+        repeated.BreakFaces.AddRange(repeated.BreakFaces.Where(face => face.Shape == "rung").ToArray());
+        plan = BreakPlanner.Find(repeated, 0, 1.5, 0.032);
+        Check(plan != null && plan.Repetitions.All(pattern => pattern.Count == 6),
+            "Coincident faces at one station neither interrupt pitch detection nor double the element count.");
+        repeated.BreakFaces.AddRange(repeated.BreakFaces.Where(face => face.Shape == "rung").Distinct().Select(face => new BreakFaceGeometry
+        {
+            Kind = face.Kind, Normal = face.Normal, Area = face.Area, Shape = face.Shape,
+            Bounds = face.Bounds.Select((value, index) => value + (index == 0 || index == 3 ? 0.018 : 0)).ToArray()
+        }).ToArray());
+        plan = BreakPlanner.Find(repeated, 0, 1.5, 0.032);
+        Check(plan != null && plan.Repetitions.All(pattern => pattern.Count == 6),
+            "Interleaved inner and outer walls retain their common pitch instead of requiring equal consecutive gaps.");
+        repeated.BreakFaces.Add(new BreakFaceGeometry { Kind = "other", Bounds = new[] { 0.3, 0.0, 0.0, 1.1, 0.3, 0.1 }, Shape = "unique-bracket" });
+        Check(BreakPlanner.Find(repeated, 0, 1.5, 0.032) == null,
+            "A unique bracket cannot be omitted merely because nearby rungs repeat.");
+        double tilt = 0.0035;
+        var tiltedMatrix = (double[])Identity.Clone();
+        tiltedMatrix[4] = tiltedMatrix[8] = Math.Cos(tilt);
+        tiltedMatrix[5] = Math.Sin(tilt);
+        tiltedMatrix[7] = -Math.Sin(tilt);
+        var tiltedFaces = new List<BreakFaceGeometry>();
+        foreach (double position in new[] { 0.2, 0.4 })
+        {
+            var local = new[] { 0.0, 0.0, position, 0.3, 0.02, position };
+            var world = new[] { 0.0, -position * Math.Sin(tilt), position * Math.Cos(tilt),
+                0.3, 0.02 * Math.Cos(tilt) - position * Math.Sin(tilt), position * Math.Cos(tilt) + 0.02 * Math.Sin(tilt) };
+            var face = BreakFaceGeometry.FromAnalytic("plane", world, new[] { 0.0, -Math.Sin(tilt), Math.Cos(tilt) }, 0.006, 0, "body:" + position);
+            face.SetComponentFrame(local, new[] { 0.0, 0.0, 1.0 }, tiltedMatrix, "tilted-instance", new[] { 1.0, 0.0, 0.0 });
+            tiltedFaces.Add(face);
+        }
+        Check(tiltedFaces[0].TranslationKey(2) == tiltedFaces[1].TranslationKey(2),
+            "Identical rungs remain congruent when component placement causes transverse world-coordinate drift.");
+        var mitered = BreakFaceGeometry.FromAnalytic("cylinder", new[] { 0.0, 0.0, 0.0, 0.003, 0.003, 1.2 },
+            new[] { 0.0, 0.0, 1.0 }, 0.005, 0.003, "mitered-corner");
+        mitered.SetComponentFrame(mitered.Bounds, null, Identity, "rail-instance", new[] { 0.0, 0.0, 1.0 });
+        Check(mitered.SweepDirection != null, "Mitered cylinder trims do not block shortening of the constant extrusion interior.");
+        mitered.SweepDirection = null;
+        BreakFaceGeometry.FinalizeExtrusion(new[] { new BreakFaceGeometry { Kind = "other", Bounds = mitered.Bounds }, mitered }, new[] { 0.0, 0.0, 1.0 });
+        Check(mitered.SweepDirection != null, "Face traversal order cannot hide an unchanged extrusion side behind an earlier local end cut.");
+        var tapered = BreakFaceGeometry.FromAnalytic("plane", mitered.Bounds, new[] { 0.995, 0.0, 0.1 }, 0.01, 0, "taper");
+        tapered.SetComponentFrame(tapered.Bounds, tapered.Normal, Identity, "rail-instance", new[] { 0.0, 0.0, 1.0 });
+        Check(tapered.SweepDirection == null, "A genuinely tapered face is protected rather than mistaken for component placement.");
+        Func<double, BreakFaceGeometry[]> tube = position =>
+        {
+            var faces = new List<BreakFaceGeometry>();
+            foreach (double x in new[] { 0.0, 0.25 })
+            {
+                faces.Add(new BreakFaceGeometry { Kind = "plane", Normal = new[] { x == 0 ? -1.0 : 1.0, 0.0, 0.0 },
+                    Bounds = new[] { x, 0.0, position, x, 0.02, position + 0.02 }, Area = 0.000144, Shape = "unique-cap:" + position });
+            }
+            foreach (int transverse in new[] { 1, 2 })
+            {
+                foreach (double wall in new[] { 0.0, 0.002, 0.018, 0.02 })
+                {
+                    var bounds = new[] { 0.0, 0.0, position, 0.25, 0.02, position + 0.02 };
+                    bool inner = wall == 0.002 || wall == 0.018;
+                    if (inner)
+                    {
+                        int other = 3 - transverse;
+                        bounds[other] += 0.002;
+                        bounds[other + 3] -= 0.002;
+                    }
+                    bounds[transverse] = bounds[transverse + 3] = wall + (transverse == 2 ? position : 0);
+                    var normal = new double[3];
+                    normal[transverse] = (wall < 0.01 ? -1 : 1) * (inner ? -1 : 1);
+                    faces.Add(new BreakFaceGeometry { Kind = "plane", Normal = normal, Bounds = bounds, Area = 0.25 * (inner ? 0.016 : 0.02), Shape = "lateral" });
+                }
+            }
+            BreakFaceGeometry.FinalizeExtrusion(faces, new[] { 1.0, 0.0, 0.0 });
+            return faces.ToArray();
+        };
+        var firstTube = tube(0.2);
+        var nextTube = tube(0.4);
+        Check(firstTube[0].Shape.StartsWith("extrusion-cap:", StringComparison.Ordinal) && firstTube[0].Shape == nextTube[0].Shape,
+            "A complete analytic hollow extrusion proves congruent annular end faces despite different body identities.");
+        Check(SheetPlan.QuarterTurnImprovesFit(0.310, 2.696, 0.731, 0.178),
+            "A long full section fits horizontally instead of extending beyond A1 vertically.");
+        Check(!SheetPlan.QuarterTurnImprovesFit(0.120, 0.070, 0.310, 0.180),
+            "An already well-oriented compact section keeps its original direction.");
+        Check(SheetPlan.SectionCaption("РОЗРІЗ А-А", 0.25, 1, true) == "РОЗРІЗ А-А (1:4), повернуто на 90°",
+            "A rotated independent full section explicitly identifies its direction and scale.");
+        Check(SheetPlan.SectionCaption("РОЗРІЗ А-А", 1, 1, false) == "РОЗРІЗ А-А",
+            "A normal section at the sheet scale keeps its original linked caption.");
+        Check(SheetPlan.SectionCaption("РОЗРІЗ А-А\n1 : 4", 0.25, 1, false) == "РОЗРІЗ А-А\n1 : 4",
+            "A scale already supplied by the native view label is not repeated.");
+        var ladder = new PartGeometry { Bounds = new[] { 0.0, 0.0, 0.0, 0.310, 0.130, 2.696 } };
+        Check(SheetPlan.BroadAssemblyFaceAxis(ladder) == 1,
+            "A long frame uses its broad longitudinal projection instead of a narrow end view.");
+        ladder.Bounds = new[] { 0.0, 0.0, 0.0, 2.696, 0.310, 0.130 };
+        Check(SheetPlan.BroadAssemblyFaceAxis(ladder) == 2, "The broad face follows model geometry when the long frame changes axes.");
+        var isometric = (double[])Identity.Clone();
+        isometric[4] = 0.816;
+        isometric[5] = 0.577;
+        Check(AssemblyOrientation.IsUpright(isometric, 1, 1), "An isometric camera follows world up even when the main plan view has no projected Y-up component.");
+        Check(!AssemblyOrientation.IsUpright(isometric, 1, -1), "Explicit model-up metadata still rejects a reversed assembly camera.");
+        isometric[5] = -0.577;
+        Check(!AssemblyOrientation.IsUpright(isometric, 1, 1), "A camera facing the underside is rejected even if its vertical projection points upward.");
     }
 
     private static void InstalledBomResources()
@@ -643,6 +975,16 @@ public static class PlannerTests
         var free = SheetPlan.FindFreeBlock(0.210, 0.297, 0.120, 0.030, occupied, 0.004);
         Check(free != null && free[3] < 0.150 && free[1] >= 0.063, "Technical text uses genuine free space above the title block without covering a view.");
         Check(SheetPlan.FindFreeBlock(0.210, 0.297, 0.300, 0.030, occupied, 0.004) == null, "A text block wider than the usable sheet is rejected.");
+        var projectedBlock = SheetPlan.FindFreeBlock(0.420, 0.297, 0.1483, 0.1769,
+            new[] { new[] { 0.1408, 0.1952, 0.2792, 0.2325 } }, 0.008);
+        Check(projectedBlock != null && projectedBlock[2] < 0.232 && projectedBlock[3] < 0.1952,
+            "A tall broken projection fits left of the A3 title block below the main view without enlarging the sheet.");
+        Check(!SheetPlan.StrokeInsideFrame(new[] { 0.510, 0.020, 0.510, 0.170 }, 0.594, 0.420),
+            "A vertical dimension crossing the title block is rejected even when its caption is above the block.");
+        Check(SheetPlan.StrokeInsideFrame(new[] { 0.280, 0.020, 0.280, 0.170 }, 0.594, 0.420),
+            "A dimension alongside a lower view can extend below the title block top when it stays to the left.");
+        Check(!SheetPlan.StrokeInsideFrame(new[] { 0.390, 0.020, 0.550, 0.090 }, 0.594, 0.420),
+            "A diagonal leader with valid endpoints cannot cut through the title block.");
         var candidates = NativeLayout.RemotePositions(new[] { 0.070, 0.180, 0.350, 0.235 }, new[] { 0.320, 0.250 }, 0.420, 0.297, 1).ToArray();
         Check(candidates.Length <= 120 && candidates.Any(point => point[1] < 0.120), "Bounded layout searches free lanes beyond the old 40 mm neighbourhood.");
         var label = NativeLayout.SectionTextEnvelope(0.300, 0.240, 0.0035, 1);

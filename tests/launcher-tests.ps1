@@ -1,6 +1,8 @@
 $ErrorActionPreference = 'Stop'
 $project = Split-Path $PSScriptRoot -Parent
 $launcher = Join-Path $project 'launcher.vbs'
+$exporter = Join-Path $project 'export-pdf.vbs'
+$runtimeLibrary = Join-Path $project 'tools\launcher-runtime.vbs'
 $cscript = Join-Path $env:WINDIR 'System32\cscript.exe'
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('SemanticLauncherTests_' + [Guid]::NewGuid().ToString('N'))
 $script:checks = 0
@@ -50,6 +52,20 @@ try {
     Assert-Check ($help.ExitCode -eq 0 -and $help.Text.Contains('/compileonly')) 'Help must work without an input model.'
     $compiled = Invoke-Launcher $launcher @('/compileonly')
     Assert-Check ($compiled.ExitCode -eq 0 -and $compiled.Text.Contains('SolidWorks was not started.')) ('Compilation-only failed: ' + $compiled.Text)
+    $exportHelp = Invoke-Launcher $exporter @('/help')
+    Assert-Check ($exportHelp.ExitCode -eq 0 -and $exportHelp.Text.Contains('/input:FOLDER') -and -not $exportHelp.Text.Contains('/recursive') -and -not $exportHelp.Text.Contains('/overwrite')) 'PDF exporter help must omit the removed switches.'
+    $exportMissingOutput = Invoke-Launcher $exporter @('/input:unused')
+    Assert-Check ($exportMissingOutput.ExitCode -ne 0 -and $exportMissingOutput.Text.Contains('Output folder is required')) 'PDF export requires an explicit destination.'
+    $exportUnknown = Invoke-Launcher $exporter @('/input:unused', '/out:unused', '/paper:A3')
+    Assert-Check ($exportUnknown.ExitCode -ne 0 -and $exportUnknown.Text.Contains('Unknown option')) 'PDF export cannot silently accept generation options.'
+    foreach ($removedSwitch in @('/recursive','/overwrite')) {
+        $removed = Invoke-Launcher $exporter @('/input:unused', '/out:unused', $removedSwitch)
+        Assert-Check ($removed.ExitCode -ne 0 -and $removed.Text.Contains('Unknown option')) 'Removed PDF switches must fail before starting CAD.'
+    }
+    $emptyDrawings = Join-Path $testRoot 'empty drawings'
+    New-Item -ItemType Directory -Path $emptyDrawings | Out-Null
+    $emptyExport = Invoke-Launcher $exporter @("/input:$emptyDrawings", ('/out:' + (Join-Path $testRoot 'empty-pdf')))
+    Assert-Check ($emptyExport.ExitCode -eq 0 -and $emptyExport.Text.Contains('drawings=0') -and -not $emptyExport.Text.Contains('starting dedicated SolidWorks')) 'An empty PDF export must not start CAD.'
     $unknown = Invoke-Launcher $launcher @('/input:unused.SLDPRT', '/unknown:value')
     Assert-Check ($unknown.ExitCode -ne 0 -and $unknown.Text.Contains('Unknown option')) 'Unknown options must fail.'
     $invalid = Invoke-Launcher $launcher @('/compileonly', '/timeout:29')
@@ -58,6 +74,9 @@ try {
     $copyProject = Join-Path $testRoot ('project with spaces & ' + [char]0x416)
     New-Item -ItemType Directory -Path (Join-Path $copyProject 'modules') -Force | Out-Null
     Copy-Item -LiteralPath $launcher -Destination (Join-Path $copyProject 'launcher.vbs')
+    Copy-Item -LiteralPath $exporter -Destination (Join-Path $copyProject 'export-pdf.vbs')
+    New-Item -ItemType Directory -Path (Join-Path $copyProject 'tools') | Out-Null
+    Copy-Item -LiteralPath $runtimeLibrary -Destination (Join-Path $copyProject 'tools\launcher-runtime.vbs')
     Get-ChildItem -LiteralPath (Join-Path $project 'modules') -Filter '*.cs' | Copy-Item -Destination (Join-Path $copyProject 'modules')
     $copyLauncher = Join-Path $copyProject 'launcher.vbs'
     $unicode = Invoke-Launcher $copyLauncher @('/compileonly')
@@ -105,6 +124,28 @@ try {
 
     $defaultOutput = Invoke-Launcher $copyLauncher @('/input:' + $caseModel)
     Assert-Check ($defaultOutput.ExitCode -eq 0 -and @(Get-ChildItem -LiteralPath (Join-Path $copyProject 'build') -Directory -Filter 'output_*').Count -eq 1) 'Default output must be created under the source project.'
+    $entryPath = Join-Path $copyProject 'modules\RuntimeEntry.cs'
+    $originalEntry = [IO.File]::ReadAllText($entryPath)
+    $copyRuntime = Join-Path $copyProject 'tools\launcher-runtime.vbs'
+    $originalLauncher = [IO.File]::ReadAllText($copyRuntime)
+    $completionMarker = Join-Path $testRoot 'worker-completed.txt'
+    $markerLiteral = $completionMarker.Replace('\', '\\').Replace('"', '\"')
+    $delayedEntry = $originalEntry.Replace('return Runner.Run(options.InputPath', 'int delayedResult = Runner.Run(options.InputPath')
+    $delayedEntry = $delayedEntry.Replace('options.DesignationPattern);', 'options.DesignationPattern);' + [Environment]::NewLine +
+        '                System.Threading.Thread.Sleep(1000);' + [Environment]::NewLine +
+        '                System.IO.File.WriteAllText("' + $markerLiteral + '", "completed");' + [Environment]::NewLine +
+        '                return delayedResult;')
+    $faultyProgress = $originalLauncher.Replace('WScript.StdOut.Write chunk', 'Err.Raise 77, , "Simulated progress output failure"')
+    Assert-Check ($delayedEntry -ne $originalEntry -and $faultyProgress -ne $originalLauncher) 'The progress-failure fixture must modify both test-owned sources.'
+    try {
+        [IO.File]::WriteAllText($entryPath, $delayedEntry)
+        [IO.File]::WriteAllText($copyRuntime, $faultyProgress)
+        $outputFailure = Invoke-Launcher $copyLauncher @("/input:$caseModel", ('/out:' + (Join-Path $testRoot 'progress-output-failure')), '/reset')
+        Assert-Check ($outputFailure.ExitCode -eq 0 -and (Test-Path -LiteralPath $completionMarker)) 'A progress-output failure must not abandon the child before its completion marker or change its exit code.'
+    } finally {
+        [IO.File]::WriteAllText($entryPath, $originalEntry)
+        [IO.File]::WriteAllText($copyRuntime, $originalLauncher)
+    }
     [IO.File]::WriteAllText((Join-Path $copyProject 'modules\InvalidCompilerFixture.cs'), ('invalid C# source;' + [Environment]::NewLine) * 300)
     $badSource = Invoke-Launcher $copyLauncher @('/compileonly')
     Assert-Check ($badSource.ExitCode -ne 0 -and $badSource.Text.Contains('error CS') -and $badSource.Text.Contains('Compilation failed.') -and -not $badSource.Text.Contains('Using compiled drawing generator')) 'Compiler errors must not run a stale cached executable or block its diagnostic stream.'

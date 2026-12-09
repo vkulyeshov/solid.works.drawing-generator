@@ -10,6 +10,7 @@ namespace SemanticDrawings
 {
     public static class RefreshAssemblyOrientation
     {
+        private const double LegacyUpTolerance = 0.000001;
         public static int Run(string output)
         {
             var json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
@@ -50,7 +51,13 @@ namespace SemanticDrawings
                     }
                     model.Visible = true;
                     var mainMatrix = (double[])((MathTransform)main.ModelToViewTransform).ArrayData;
-                    bool reversed = mainMatrix[4] < 0;
+                    int upSign = job.Result.IsometricOrientationVersion >= 2 ? job.Result.IsometricUpSign
+                        : Math.Abs(mainMatrix[4]) <= LegacyUpTolerance ? 0 : Math.Sign(mainMatrix[4]);
+                    if (upSign == 0)
+                    {
+                        throw new InvalidOperationException("The old checkpoint does not define a vertical direction for this plan view. Regenerate the drawing.");
+                    }
+                    bool reversed = upSign < 0;
                     var bounds = (double[])old.GetOutline();
                     double targetX = (bounds[0] + bounds[2]) / 2, targetY = (bounds[1] + bounds[3]) / 2;
                     double viewScale = old.ScaleDecimal;
@@ -66,7 +73,7 @@ namespace SemanticDrawings
                     var position = (double[])updated.Position;
                     updated.Position = new[] { position[0] + targetX - (actual[0] + actual[2]) / 2, position[1] + targetY - (actual[1] + actual[3]) / 2 };
                     var matrix = (double[])((MathTransform)updated.ModelToViewTransform).ArrayData;
-                    if (matrix[4] * mainMatrix[4] <= 0 || matrix[5] * mainMatrix[4] <= 0)
+                    if (!AssemblyOrientation.IsUpright(matrix, 1, upSign))
                     {
                         throw new InvalidOperationException("The refreshed isometric camera is not upright.");
                     }
@@ -93,7 +100,9 @@ namespace SemanticDrawings
                             application.SetUserPreferenceToggle(SwApi.PdfInColour, colour);
                         }
                     }
-                    job.Result.IsometricOrientationVersion = 1;
+                    job.Result.IsometricOrientationVersion = 2;
+                    job.Result.IsometricUpAxis = 1;
+                    job.Result.IsometricUpSign = upSign;
                     job.Result.IsometricOrientationFingerprint = Runner.CodeFingerprint;
                     File.WriteAllText(checkpoint, json.Serialize(state), Encoding.UTF8);
                     Console.WriteLine("REFRESH " + job.Model + "; up=" + matrix[4] + "; camera=" + matrix[5]);

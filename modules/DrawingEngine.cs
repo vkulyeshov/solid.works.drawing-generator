@@ -33,6 +33,8 @@ namespace SemanticDrawings
         public List<CentreLineEntity> CentreLineEntities = new List<CentreLineEntity>();
         public List<VisibleProfileCircle> ProfileCircles = new List<VisibleProfileCircle>();
         public List<string> FullSections = new List<string>();
+        public List<string> RotatedSections = new List<string>();
+        public List<BrokenViewResult> BrokenViews = new List<BrokenViewResult>();
         public int DimensionPresentationVersion;
         public bool EndOnlySectionMarks;
         public bool RadialTextOutsideViews;
@@ -40,6 +42,7 @@ namespace SemanticDrawings
         public List<string> TechnicalRequirements = new List<string>();
         public string MaterialSpecification;
         public int IsometricOrientationVersion;
+        public int IsometricUpAxis, IsometricUpSign;
         public string IsometricOrientationFingerprint;
         public List<string> CosmeticThreadViews = new List<string>();
         public int ItemPositionStyleVersion;
@@ -74,6 +77,7 @@ namespace SemanticDrawings
         private double sheetWidth, sheetHeight;
         private double layoutScaleLimit = 2;
         private bool verticalPlateSide;
+        private bool widePlate;
         private readonly HashSet<string> covered = new HashSet<string>();
         private readonly List<Context> viewContexts = new List<Context>();
         private readonly List<Note> layoutNotes = new List<Note>();
@@ -92,6 +96,7 @@ namespace SemanticDrawings
             public View View;
             public bool LocalDetail;
             public bool SkipReferenceCollection;
+            public ViewBreakState Break;
             public double[] Matrix, Bounds;
             public List<Reference> Points = new List<Reference>();
             public List<Reference> Circles = new List<Reference>();
@@ -276,7 +281,9 @@ namespace SemanticDrawings
             }
             if (geometry.Family == "assembly" && orientation == "*Isometric")
             {
-                result.IsometricOrientationVersion = 1;
+                result.IsometricOrientationVersion = 2;
+                result.IsometricUpAxis = 1;
+                result.IsometricUpSign = geometry.SupportPoint != null && geometry.SupportPoint[1] > (geometry.Bounds[1] + geometry.Bounds[4]) / 2 ? -1 : 1;
                 result.IsometricOrientationFingerprint = Runner.CodeFingerprint;
             }
 
@@ -294,6 +301,19 @@ namespace SemanticDrawings
                 view.Angle += Math.PI;
             }
             view.SetDisplayMode3(false, SwApi.HiddenLinesRemoved, false, false);
+            if (LongAssembly && orientation == "*Isometric")
+            {
+                // Keep a long isometric overview in the free horizontal strip.
+                var rotation = (double[])((MathTransform)view.ModelToViewTransform).ArrayData;
+                int longest = Enumerable.Range(0, 3).OrderByDescending(geometry.Extent).First();
+                view.Angle -= Math.Atan2(rotation[longest * 3 + 1], rotation[longest * 3]);
+                rotation = (double[])((MathTransform)view.ModelToViewTransform).ArrayData;
+                if (rotation[result.IsometricUpAxis * 3 + 1] * result.IsometricUpSign < 0)
+                {
+                    view.Angle += Math.PI;
+                }
+                log("ISOMETRIC long axis aligned with the free horizontal strip");
+            }
             if ((horizontalAxis || verticalAxis) && geometry.Family != "assembly")
             {
                 var matrix = (double[])((MathTransform)view.ModelToViewTransform).ArrayData;
@@ -324,23 +344,21 @@ namespace SemanticDrawings
             var projected = (double[])((MathTransform)view.ModelToViewTransform).ArrayData;
             double projectedWidth = Enumerable.Range(0, 3).Sum(axis => Math.Abs(projected[axis * 3]) * geometry.Extent(axis));
             double projectedHeight = Enumerable.Range(0, 3).Sum(axis => Math.Abs(projected[axis * 3 + 1]) * geometry.Extent(axis));
-            double fit = Math.Min(maximumWidth / Math.Max(0.001, projectedWidth), maximumHeight / Math.Max(0.001, projectedHeight));
-            double viewScale = new[]
+            if (((widePlate && orientation == MainFaceView()) || (LongAssembly && orientation != "*Isometric"))
+                && SheetPlan.QuarterTurnImprovesFit(projectedWidth, projectedHeight, maximumWidth, maximumHeight))
             {
-                10.0,
-                5.0,
-                4.0,
-                2.5,
-                2.0,
-                1.0,
-                0.5,
-                0.4,
-                0.25,
-                0.2,
-                0.1,
-                0.05
-            }.First(value => value <= fit + 0.0000001 && value <= maximumScale);
+                view.Angle += Math.PI / 2;
+                projected = (double[])((MathTransform)view.ModelToViewTransform).ArrayData;
+                projectedWidth = Enumerable.Range(0, 3).Sum(axis => Math.Abs(projected[axis * 3]) * geometry.Extent(axis));
+                projectedHeight = Enumerable.Range(0, 3).Sum(axis => Math.Abs(projected[axis * 3 + 1]) * geometry.Extent(axis));
+            }
+            double fit = Math.Min(maximumWidth / Math.Max(0.001, projectedWidth), maximumHeight / Math.Max(0.001, projectedHeight));
+            double preferredScale = Math.Min(maximumScale, SheetPlan.MinimumMainScale(geometry));
+            var breakPlan = (geometry.Family == "plate" || geometry.Family == "solid" || (LongAssembly && orientation != "*Isometric")) && fit < preferredScale
+                ? FindViewBreak(projected, maximumWidth, maximumHeight, preferredScale) : null;
+            double viewScale = breakPlan == null ? StandardViewScale(fit, maximumScale) : preferredScale;
             view.ScaleDecimal = viewScale;
+            var breakState = breakPlan == null ? null : ApplyViewBreak(view, breakPlan);
             drawing.ForceRebuild3(false);
             bounds = (double[])view.GetOutline();
             var fittedCenter = SheetPlan.FitViewCenter(x, y, bounds, sheetWidth, sheetHeight);
@@ -353,6 +371,7 @@ namespace SemanticDrawings
             var context = new Context
             {
                 View = view,
+                Break = breakState,
                 SkipReferenceCollection = geometry.Family == "assembly" && orientation == "*Isometric"
             };
             Refresh(context);
@@ -392,17 +411,42 @@ namespace SemanticDrawings
 
             view.UseParentScale = true;
             view.SetDisplayMode3(false, SwApi.HiddenLinesRemoved, false, false);
+            ViewBreakState breakState = null;
+            if (parent.Break != null)
+            {
+                var orientation = (double[])((MathTransform)view.ModelToViewTransform).ArrayData;
+                int physical = parent.Break.Plan.Axis;
+                if (Math.Max(Math.Abs(orientation[physical * 3]), Math.Abs(orientation[physical * 3 + 1])) > Geometry.AxisCosine)
+                {
+                    view.RemoveAlignment();
+                    breakState = ApplyViewBreak(view, parent.Break.Plan, parent.Break);
+                }
+            }
             var matrix = (double[])((MathTransform)view.ModelToViewTransform).ArrayData;
             double width = Enumerable.Range(0, 3).Sum(axis => Math.Abs(matrix[axis * 3]) * geometry.Extent(axis));
             double height = Enumerable.Range(0, 3).Sum(axis => Math.Abs(matrix[axis * 3 + 1]) * geometry.Extent(axis));
-            if (width * parent.View.ScaleDecimal > maximumWidth + MeasurementTolerance || height * parent.View.ScaleDecimal > maximumHeight + MeasurementTolerance)
+            var actualOutline = (double[])view.GetOutline();
+            double[] freeProjection = null;
+            if ((breakState == null && (width * parent.View.ScaleDecimal > maximumWidth + MeasurementTolerance || height * parent.View.ScaleDecimal > maximumHeight + MeasurementTolerance))
+                || (breakState != null && (actualOutline[2] - actualOutline[0] > maximumWidth + ObjectGap || actualOutline[3] - actualOutline[1] > maximumHeight + ObjectGap)))
             {
-                log("PROJECTED capacity physical=" + width + "/" + height + "; parent=" + parent.View.ScaleDecimal + "; available=" + maximumWidth + "/" + maximumHeight + "; bounds=" + string.Join(",", geometry.Bounds));
-                throw new SheetCapacityException("The linked projection does not fit at its parent view scale.");
+                log("PROJECTED capacity physical=" + width + "/" + height + "; parent=" + parent.View.ScaleDecimal + "; available=" + maximumWidth + "/" + maximumHeight + "; bounds=" + string.Join(",", geometry.Bounds)
+                    + "; outline=" + string.Join(",", actualOutline));
+                freeProjection = SheetPlan.FindFreeBlock(sheetWidth, sheetHeight,
+                    actualOutline[2] - actualOutline[0] + ObjectGap,
+                    actualOutline[3] - actualOutline[1] + ObjectGap,
+                    viewContexts.Select(existingContext => existingContext.Bounds), LanePitch);
+                if (freeProjection == null)
+                {
+                    throw new SheetCapacityException("The linked projection does not fit at its parent view scale.");
+                }
+                x = (freeProjection[0] + freeProjection[2]) / 2;
+                y = (freeProjection[1] + freeProjection[3]) / 2;
+                log("PROJECTED using free sheet area; centre=" + x + "," + y);
             }
 
             drawing.ForceRebuild3(false);
-            if (geometry.Family == "assembly")
+            if (geometry.Family == "assembly" || breakState != null || freeProjection != null)
             {
                 view.RemoveAlignment();
                 var outline = (double[])view.GetOutline();
@@ -412,7 +456,8 @@ namespace SemanticDrawings
             }
             var context = new Context
             {
-                View = view
+                View = view,
+                Break = breakState
             };
             Refresh(context);
             if (!SheetPlan.InsideFrame(context.Bounds, sheetWidth, sheetHeight))
@@ -477,7 +522,7 @@ namespace SemanticDrawings
                             p = Transform(p, assemblyTransform);
                         }
 
-                        context.Points.Add(new Reference { Entity = vertex, Model = p, Paper = Transform(p, context.Matrix) });
+                        context.Points.Add(new Reference { Entity = vertex, Model = p, Paper = PaperPoint(context, p) });
                     }
 
                     var curve = edge.GetCurve() as Curve;
@@ -502,7 +547,7 @@ namespace SemanticDrawings
                         Entity = edge,
                         Edge = edge,
                         Model = center,
-                        Paper = Transform(center, context.Matrix),
+                        Paper = PaperPoint(context, center),
                         Axis = circleAxis,
                         Radius = parameters[6],
                         Circle = true,
@@ -586,7 +631,7 @@ namespace SemanticDrawings
 
         private bool Linear(Context context, Reference first, Reference second, int axis, string side, string role, bool maximumArcs, int count)
         {
-            double expected = Math.Abs(first.Paper[axis] - second.Paper[axis]) / context.View.ScaleDecimal;
+            double expected = Math.Abs(Transform(first.Model, context.Matrix)[axis] - Transform(second.Model, context.Matrix)[axis]) / context.View.ScaleDecimal;
             if (maximumArcs)
             {
                 expected += first.Radius + second.Radius;
@@ -624,12 +669,17 @@ namespace SemanticDrawings
                 }
             }
 
+            if (display == null)
+            {
+                log("DIM native reference unavailable; trying exact sketch reference: " + role);
+                return false;
+            }
             return Commit(display, expected, key, role, count);
         }
 
         private Reference Nearest(Context context, double[] point, bool preferCircle)
         {
-            var paper = Transform(point, context.Matrix);
+            var paper = PaperPoint(context, point);
             return context.Points.Where(item => !preferCircle || item.Circle).OrderBy(item => Math.Pow(item.Paper[0] - paper[0], 2) + Math.Pow(item.Paper[1] - paper[1], 2)).FirstOrDefault();
         }
 
@@ -660,8 +710,8 @@ namespace SemanticDrawings
                 return;
             }
 
-            var pa = Transform(a, context.Matrix);
-            var pb = Transform(b, context.Matrix);
+            var pa = PaperPoint(context, a);
+            var pb = PaperPoint(context, b);
             if (Math.Abs(first.Paper[axis] - pa[axis]) > MeasurementTolerance * context.View.ScaleDecimal || Math.Abs(second.Paper[axis] - pb[axis]) > MeasurementTolerance * context.View.ScaleDecimal)
             {
                 DerivedLinear(context, a, b, axis, side, role, count, key, false);
@@ -734,7 +784,8 @@ namespace SemanticDrawings
             var sketch = (Sketch)context.View.GetSketch();
             var matrix = (double[])((MathTransform)sketch.ModelToSketchTransform).ArrayData;
             var local = Transform(paper, matrix);
-            var at = forcedLabel ?? Label(context, side, side == "top" || side == "bottom" ? paper[0] : paper[1]);
+            var labelPoint = FoldPaper(context, paper);
+            var at = forcedLabel ?? Label(context, side, side == "top" || side == "bottom" ? labelPoint[0] : labelPoint[1]);
             sheetDocument.ActivateView(context.View.Name);
             drawing.ClearSelection2(true);
             bool focus = context.View.FocusLocked;
@@ -848,7 +899,9 @@ namespace SemanticDrawings
                 return false;
             }
 
-            var at = forcedLabel ?? Label(context, side, (a[axis] + b[axis]) / 2);
+            var paperA = FoldPaper(context, a);
+            var paperB = FoldPaper(context, b);
+            var at = forcedLabel ?? Label(context, side, (paperA[axis] + paperB[axis]) / 2);
             var sketch = (Sketch)context.View.GetSketch();
             var transform = (double[])((MathTransform)sketch.ModelToSketchTransform).ArrayData;
             var localA = Transform(a, transform);
@@ -868,10 +921,21 @@ namespace SemanticDrawings
 
             int nativeAxis = Geometry.SketchAxis(transform, axis);
             var display = (nativeAxis == 0 ? drawing.AddHorizontalDimension2(at[0], at[1], 0) : drawing.AddVerticalDimension2(at[0], at[1], 0)) as DisplayDimension;
+            if (display == null && helper is SketchLine)
+            {
+                drawing.ClearSelection2(true);
+                var line = (SketchLine)helper;
+                if (((SketchPoint)line.GetStartPoint2()).Select4(false, null) && ((SketchPoint)line.GetEndPoint2()).Select4(true, null))
+                {
+                    display = (nativeAxis == 0 ? drawing.AddHorizontalDimension2(at[0], at[1], 0) : drawing.AddVerticalDimension2(at[0], at[1], 0)) as DisplayDimension;
+                }
+            }
             context.View.FocusLocked = focus;
             if (display == null)
             {
-                throw new InvalidOperationException("Cannot create the exact reference dimension: " + role + "; paper axis=" + axis + "; sketch axis=" + nativeAxis);
+                throw new InvalidOperationException("Cannot create the exact reference dimension: " + role + "; paper axis=" + axis + "; sketch axis=" + nativeAxis
+                    + "; model=" + string.Join(",", first) + " / " + string.Join(",", second)
+                    + "; local=" + string.Join(",", localA) + " / " + string.Join(",", localB) + "; label=" + string.Join(",", at));
             }
 
             if (display != null)
@@ -920,7 +984,7 @@ namespace SemanticDrawings
 
         private Annotation LeaderCallout(Context context, double[] modelPoint, string side, string text)
         {
-            var foot = Transform(modelPoint, context.Matrix);
+            var foot = PaperPoint(context, modelPoint);
             var at = Label(context, side, side == "top" || side == "bottom" ? foot[0] : foot[1]);
             drawing.ClearSelection2(true);
             sheetDocument.ActivateView("");
@@ -1456,8 +1520,13 @@ namespace SemanticDrawings
             first.Select4(false, null);
             second.Select4(true, null);
             string side = principal == 1 ? "top" : "right";
-            var at = Label(context, side, (a[1 - principal] + b[1 - principal]) / 2);
-            var display = drawing.AddDimension2(at[0], at[1], 0) as DisplayDimension;
+            var foldedA = FoldPaper(context, a);
+            var foldedB = FoldPaper(context, b);
+            var at = Label(context, side, (foldedA[1 - principal] + foldedB[1 - principal]) / 2);
+            double edgeLength = Math.Sqrt(Math.Pow(b[0] - a[0], 2) + Math.Pow(b[1] - a[1], 2));
+            var sector = new[] { a[0] + ObjectGap * ((b[0] - a[0]) / edgeLength + (principal == 0 ? 1 : 0)),
+                a[1] + ObjectGap * ((b[1] - a[1]) / edgeLength + (principal == 1 ? 1 : 0)), 0.0 };
+            var display = drawing.AddDimension2(sector[0], sector[1], 0) as DisplayDimension;
             context.View.FocusLocked = false;
             if (display != null)
             {
@@ -1466,6 +1535,7 @@ namespace SemanticDrawings
 
             if (Commit(display, expected, key, "incline-angle", count, true, true))
             {
+                ((Annotation)display.GetAnnotation()).SetPosition2(at[0], at[1], 0);
                 display.SetText(1, "");
                 if (count > 1)
                 {
@@ -1938,9 +2008,33 @@ namespace SemanticDrawings
             }
             missingProducts = unavailableProducts == null ? new StandardProduct[0] : unavailableProducts.ToArray();
             sourceModel = model;
+            log("STAGE reading manufacturing data");
+            var analysisClock = System.Diagnostics.Stopwatch.StartNew();
             manufacturing = ManufacturingData.Read(model, log);
+            log("TIMING manufacturing data | " + analysisClock.Elapsed.TotalSeconds.ToString("0.0", CultureInfo.InvariantCulture) + " seconds");
             exactExtrema.Clear();
-            geometry = Geometry.Read(model);
+            log("STAGE reading model geometry");
+            analysisClock.Restart();
+            bool previousCommandState = sw.CommandInProgress;
+            try
+            {
+                sw.CommandInProgress = true;
+                geometry = Geometry.Read(model);
+            }
+            finally
+            {
+                sw.CommandInProgress = previousCommandState;
+            }
+            log("TIMING model geometry | " + analysisClock.Elapsed.TotalSeconds.ToString("0.0", CultureInfo.InvariantCulture) + " seconds");
+            if (Enumerable.Range(0, 3).Max(axis => geometry.Extent(axis)) > LongPartThreshold)
+            {
+                string diagnosticFolder = Path.Combine(output, "Diagnostics");
+                Directory.CreateDirectory(diagnosticFolder);
+                File.WriteAllText(Path.Combine(diagnosticFolder, Path.GetFileNameWithoutExtension(model.GetPathName()) + ".break-geometry.json"),
+                    new System.Web.Script.Serialization.JavaScriptSerializer { MaxJsonLength = int.MaxValue }
+                        .Serialize(new { geometry.Bounds, geometry.BreakFaces }), System.Text.Encoding.UTF8);
+            }
+            widePlate = geometry.Family == "plate" && Enumerable.Range(0, 3).Max(axis => geometry.Extent(axis)) > LongPartThreshold;
             if (geometry.Family == "assembly")
             {
                 manufacturing.Threads.AddRange(geometry.AssemblyThreads);
@@ -1999,7 +2093,9 @@ namespace SemanticDrawings
             int modelError = 0, modelWarning = 0;
             if (!model.Save3(SwApi.SaveSilent, ref modelError, ref modelWarning))
             {
-                throw new InvalidOperationException("Cannot save named views in the owned model copy: " + modelError);
+                throw new InvalidOperationException("Cannot save named views in the owned model copy: " + modelError
+                    + "; warnings=" + modelWarning + "; path=" + model.GetPathName()
+                    + ". Check write access and whether this output copy is open in another application.");
             }
 
             var candidates = SheetPlan.Candidates(paper).ToArray();
@@ -2043,32 +2139,48 @@ namespace SemanticDrawings
                     double maxWidth = spec.MainWidth;
                     if (geometry.Family == "solid")
                     {
-                        var main = MakeView(MainFaceView(), spec.MainX, sheetHeight * 0.72, spec.MainWidth, spec.MainHeight, 2, false);
+                        bool wideSolid = Enumerable.Range(0, 3).Max(axis => geometry.Extent(axis)) > LongPartThreshold;
+                        var main = MakeView(MainFaceView(), wideSolid ? sheetWidth / 2 : spec.MainX, sheetHeight * 0.72,
+                            wideSolid ? sheetWidth - WideViewMargin : spec.MainWidth,
+                            wideSolid ? sheetHeight * 0.32 : spec.MainHeight, 2, false);
+                        if (wideSolid && paper == "auto" && main.View.ScaleDecimal < SheetPlan.MinimumMainScale(geometry))
+                        {
+                            throw new SheetCapacityException("The long solid profile needs a wider sheet for readable feature dimensions.");
+                        }
                         ProfileDimensions(main);
                         Overall(main, 1, "right", "overall-height");
-                        var side = ProjectedView(main, spec.MainX, sheetHeight * 0.40, spec.MainWidth, sheetHeight * 0.32);
+                        var side = ProjectedView(main, wideSolid ? sheetWidth / 2 : spec.MainX,
+                            sheetHeight * (wideSolid ? 0.34 : 0.40), wideSolid ? sheetWidth - WideViewMargin : spec.MainWidth,
+                            sheetHeight * (wideSolid ? 0.28 : 0.32));
                         int depthAxis = Math.Abs(side.Matrix[geometry.Axis * 3]) > Math.Abs(side.Matrix[geometry.Axis * 3 + 1]) ? 0 : 1;
                         Overall(side, depthAxis, depthAxis == 0 ? "bottom" : "right", "overall-depth");
                         MountingBore(side);
                     }
                     else if (geometry.Family == "plate")
                     {
-                        var main = MakeView(MainFaceView(), x, spec.MainY, maxWidth, spec.MainHeight, 2, false);
+                        var main = MakeView(MainFaceView(), widePlate ? sheetWidth / 2 : x,
+                            widePlate ? sheetHeight * 0.72 : spec.MainY,
+                            widePlate ? sheetWidth - WideViewMargin : maxWidth,
+                            widePlate ? sheetHeight * 0.32 : spec.MainHeight, 2, false);
                         if (paper == "auto" && main.View.ScaleDecimal < SheetPlan.MinimumMainScale(geometry))
                         {
                             throw new SheetCapacityException("Main profile would be too small for its feature dimensions.");
                         }
 
                         ProfileDimensions(main);
-                        if (!large)
+                        if (!large || widePlate)
                         {
                             Overall(main, 1, "right", "overall-height");
                         }
 
-                        verticalPlateSide = large;
+                        verticalPlateSide = large && !widePlate;
                         int normal = Enumerable.Range(0, 3).OrderByDescending(axis => Math.Abs(main.Matrix[axis * 3 + (large ? 0 : 1)])).First();
-                        var side = ProjectedView(main, large ? sheetWidth * 0.79 : x, large ? spec.MainY : sheetHeight * 0.31, large ? sheetWidth * 0.12 : maxWidth, large ? spec.MainHeight : 0.025);
-                        if (large)
+                        var side = ProjectedView(main,
+                            widePlate ? sheetWidth / 2 : large ? sheetWidth * 0.79 : x,
+                            widePlate ? sheetHeight * 0.34 : large ? spec.MainY : sheetHeight * 0.31,
+                            widePlate ? sheetWidth - WideViewMargin : large ? sheetWidth * 0.12 : maxWidth,
+                            widePlate ? sheetHeight * 0.28 : large ? spec.MainHeight : 0.025);
+                        if (large && !widePlate)
                         {
                             Overall(side, 0, "bottom", "thickness");
                             Overall(side, 1, "right", "overall-height");
@@ -2208,21 +2320,10 @@ namespace SemanticDrawings
                     {
                         Directory.CreateDirectory(Path.Combine(output, "PDF"));
                         result.Pdf = Path.Combine(output, "PDF", stem + ".pdf");
-                        var pdf = (ExportPdfData)sw.GetExportFileData(SwApi.ExportPdf);
-                        pdf.ViewPdfAfterSaving = false;
-                        pdf.SetSheets(SwApi.ExportAllSheets, null);
-                        bool previousPdfColour = sw.GetUserPreferenceToggle(SwApi.PdfInColour);
-                        try
+                        int pdfWarnings = PdfExport.Save(sw, drawing, result.Pdf, true);
+                        if (pdfWarnings != 0)
                         {
-                            sw.SetUserPreferenceToggle(SwApi.PdfInColour, true);
-                            if (!drawing.Extension.SaveAs(result.Pdf, SwApi.SaveCurrentVersion, SwApi.SaveSilent, pdf, ref error, ref warning))
-                            {
-                                throw new InvalidOperationException("PDF save failed: " + error);
-                            }
-                        }
-                        finally
-                        {
-                            sw.SetUserPreferenceToggle(SwApi.PdfInColour, previousPdfColour);
+                            Warning("PDF export warning flags: " + pdfWarnings);
                         }
                     }
 

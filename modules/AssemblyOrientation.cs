@@ -8,6 +8,13 @@ namespace SemanticDrawings
         private const string IsometricName = "SG_Isometric";
         private const double DirectionTolerance = 0.000001;
 
+        public static bool IsUpright(double[] matrix, int upAxis, int upSign)
+        {
+            return matrix != null && matrix.Length >= 9 && upAxis >= 0 && upAxis < 3 && Math.Abs(upSign) == 1
+                && matrix[upAxis * 3 + 1] * upSign > DirectionTolerance
+                && matrix[upAxis * 3 + 2] * upSign > DirectionTolerance;
+        }
+
         public static View CreateIsometric(SldWorks application, ModelDoc2 drawing, DrawingDoc document, ModelDoc2 model, bool reversedUp, double x, double y)
         {
             int error = 0;

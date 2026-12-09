@@ -5,12 +5,14 @@
     {
         public const int PartDocument = 1;
         public const int AssemblyDocument = 2;
+        public const int DrawingDocument = 3;
         public const int OpenSilent = 1;
         public const int SaveSilent = 1;
         public const int SaveCurrentVersion = 0;
         public const int CustomSheetTemplate = 12;
         public const int ExportPdf = 1;
         public const int ExportAllSheets = 1;
+        public const int ExportSpecifiedSheets = 3;
         public const int FrontView = 1;
         public const int RightView = 4;
         public const int TopView = 5;
