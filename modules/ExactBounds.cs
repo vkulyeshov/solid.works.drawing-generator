@@ -43,10 +43,17 @@ namespace SemanticDrawings
 
         public static double[] Point(ModelDoc2 model, int axis, bool maximum)
         {
+            var direction = new double[3];
+            direction[axis] = 1;
+            return Point(model, direction, maximum);
+        }
+
+        public static double[] Point(ModelDoc2 model, double[] direction, bool maximum, Body2[] selectedBodies = null)
+        {
             var instances = new List<Instance>();
             if (model.GetType() == SwApi.PartDocument)
             {
-                var bodies = ((PartDoc)model).GetBodies2(0, true) as object[];
+                var bodies = selectedBodies == null ? ((PartDoc)model).GetBodies2(0, true) as object[] : Array.ConvertAll(selectedBodies, body => (object)body);
                 if (bodies != null)
                 {
                     foreach (Body2 body in bodies)
@@ -90,13 +97,16 @@ namespace SemanticDrawings
             {
                 var matrix = instance.Transform;
                 double x, y, z;
-                if (!instance.Body.GetExtremePoint(sign * matrix[axis], sign * matrix[3 + axis], sign * matrix[6 + axis], out x, out y, out z))
+                if (!instance.Body.GetExtremePoint(sign * (direction[0] * matrix[0] + direction[1] * matrix[1] + direction[2] * matrix[2]),
+                    sign * (direction[0] * matrix[3] + direction[1] * matrix[4] + direction[2] * matrix[5]),
+                    sign * (direction[0] * matrix[6] + direction[1] * matrix[7] + direction[2] * matrix[8]), out x, out y, out z))
                 {
                     throw new InvalidOperationException("Exact body extremum could not be calculated.");
                 }
 
                 var point = Transform(new[] { x, y, z }, matrix);
-                if (best == null || point[axis] * sign > best[axis] * sign)
+                if (best == null || (point[0] * direction[0] + point[1] * direction[1] + point[2] * direction[2]) * sign
+                    > (best[0] * direction[0] + best[1] * direction[1] + best[2] * direction[2]) * sign)
                 {
                     best = point;
                 }

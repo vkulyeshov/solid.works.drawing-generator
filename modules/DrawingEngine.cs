@@ -50,6 +50,11 @@ namespace SemanticDrawings
         public int DimensionRowsVersion;
         public int RequirementLayoutVersion;
         public List<string> CentredDimensions = new List<string>();
+        public List<ManufacturingSourceResult> ManufacturingTables = new List<ManufacturingSourceResult>();
+        public List<BodyDrawingView> BodyViews = new List<BodyDrawingView>();
+        public string[] SheetNames = new string[0];
+        public Dictionary<string, List<double[]>> SheetCentreLines = new Dictionary<string, List<double[]>>();
+        public List<WeldmentPosition> WeldmentPositions = new List<WeldmentPosition>();
     }
 
     public sealed partial class DrawingEngine
@@ -60,6 +65,7 @@ namespace SemanticDrawings
         private const double MeasurementTolerance = 0.00001;
         private const double MinimumInternalSlotRun = 0.030;
         private const int VisibleEdges = 1;
+        private const int MaximumScaleRetriesPerSheet = 2;
         private readonly SldWorks sw;
         private readonly Action<string> log;
         private readonly ModelNaming naming;
@@ -69,6 +75,7 @@ namespace SemanticDrawings
         private PartGeometry geometry;
         private ModelDoc2 sourceModel;
         private ManufacturingData manufacturing;
+        private ManufacturingData documentManufacturing;
         private string preparedSheetFormat;
         private string assemblyBomTemplate;
         private readonly Dictionary<string, double[]> exactExtrema = new Dictionary<string, double[]>();
@@ -270,7 +277,7 @@ namespace SemanticDrawings
 
         private Context MakeView(string orientation, double x, double y, double maximumWidth, double maximumHeight, double maximumScale, bool horizontalAxis, bool verticalAxis = false)
         {
-            maximumScale = Math.Min(maximumScale, layoutScaleLimit);
+            maximumScale = Math.Min(maximumScale, currentBodyGroup == null ? layoutScaleLimit : currentBodyProfile ? 2 : bodyDetailScaleLimit);
             log("STAGE creating view " + orientation);
             var view = geometry.Family == "assembly" && orientation == "*Isometric"
                 ? AssemblyOrientation.CreateIsometric(sw, drawing, sheetDocument, sourceModel, geometry.SupportPoint != null && geometry.SupportPoint[1] > (geometry.Bounds[1] + geometry.Bounds[4]) / 2, x, y)
@@ -293,8 +300,31 @@ namespace SemanticDrawings
             }
 
             ActivateDrawing();
+            if (geometry.NativeBodies != null)
+            {
+                view.ReferencedConfiguration = ((Configuration)sourceModel.ConfigurationManager.ActiveConfiguration).Name;
+                view.Bodies = geometry.NativeBodies.Select(body => new System.Runtime.InteropServices.DispatchWrapper(body)).ToArray();
+            }
             view.UseSheetScale = SwApi.IndependentViewScale;
             view.ScaleDecimal = 1;
+            if (geometry.NativeBodies != null && currentBodyRight != null)
+            {
+                drawing.ForceRebuild3(false);
+                var rotation = (double[])((MathTransform)view.ModelToViewTransform).ArrayData;
+                double alongX = Enumerable.Range(0, 3).Sum(index => currentBodyRight[index] * rotation[index * 3]);
+                double alongY = Enumerable.Range(0, 3).Sum(index => currentBodyRight[index] * rotation[index * 3 + 1]);
+                if (Math.Sqrt(alongX * alongX + alongY * alongY) < Geometry.AxisCosine)
+                {
+                    throw new InvalidOperationException("The saved body camera does not contain its intended horizontal direction: " + orientation
+                        + "; intended=" + string.Join(",", currentBodyRight) + "; matrix=" + string.Join(",", rotation));
+                }
+                view.Angle -= Math.Atan2(alongY, alongX);
+                rotation = (double[])((MathTransform)view.ModelToViewTransform).ArrayData;
+                if (Enumerable.Range(0, 3).Sum(index => currentBodyUp[index] * rotation[index * 3 + 1]) < 0)
+                {
+                    view.Angle += Math.PI;
+                }
+            }
             if (geometry.Family == "assembly" && orientation != "*Isometric" && geometry.SupportPoint != null
                 && geometry.SupportPoint[1] > (geometry.Bounds[1] + geometry.Bounds[4]) / 2)
             {
@@ -321,14 +351,14 @@ namespace SemanticDrawings
                 view.Angle += (verticalAxis ? Math.PI / 2 : 0) - angle;
             }
 
-            if (geometry.Family == "plate" && orientation != MainFaceView())
+            if (currentBodyGroup == null && geometry.Family == "plate" && orientation != MainFaceView())
             {
                 var rotation = (double[])((MathTransform)view.ModelToViewTransform).ArrayData;
                 double current = Math.Atan2(rotation[geometry.Axis * 3 + 1], rotation[geometry.Axis * 3]);
                 view.Angle += (verticalPlateSide ? 0 : Math.PI / 2) - current;
             }
 
-            if (geometry.Family == "solid" && orientation == MainFaceView())
+            if (currentBodyGroup == null && geometry.Family == "solid" && orientation == MainFaceView())
             {
                 var rotation = (double[])((MathTransform)view.ModelToViewTransform).ArrayData;
                 double width = Enumerable.Range(0, 3).Sum(axis => Math.Abs(rotation[axis * 3]) * geometry.Extent(axis));
@@ -344,7 +374,7 @@ namespace SemanticDrawings
             var projected = (double[])((MathTransform)view.ModelToViewTransform).ArrayData;
             double projectedWidth = Enumerable.Range(0, 3).Sum(axis => Math.Abs(projected[axis * 3]) * geometry.Extent(axis));
             double projectedHeight = Enumerable.Range(0, 3).Sum(axis => Math.Abs(projected[axis * 3 + 1]) * geometry.Extent(axis));
-            if (((widePlate && orientation == MainFaceView()) || (LongAssembly && orientation != "*Isometric"))
+            if (currentBodyGroup == null && ((widePlate && orientation == MainFaceView()) || geometry.Family == "weldment" || (LongAssembly && orientation != "*Isometric"))
                 && SheetPlan.QuarterTurnImprovesFit(projectedWidth, projectedHeight, maximumWidth, maximumHeight))
             {
                 view.Angle += Math.PI / 2;
@@ -353,8 +383,17 @@ namespace SemanticDrawings
                 projectedHeight = Enumerable.Range(0, 3).Sum(axis => Math.Abs(projected[axis * 3 + 1]) * geometry.Extent(axis));
             }
             double fit = Math.Min(maximumWidth / Math.Max(0.001, projectedWidth), maximumHeight / Math.Max(0.001, projectedHeight));
-            double preferredScale = Math.Min(maximumScale, SheetPlan.MinimumMainScale(geometry));
-            var breakPlan = (geometry.Family == "plate" || geometry.Family == "solid" || (LongAssembly && orientation != "*Isometric")) && fit < preferredScale
+            if (geometry.NativeBodies != null)
+            {
+                projectedWidth = bounds[2] - bounds[0];
+                projectedHeight = bounds[3] - bounds[1];
+                fit = Math.Min(maximumWidth / Math.Max(Geometry.ToleranceMetres, projectedWidth), maximumHeight / Math.Max(Geometry.ToleranceMetres, projectedHeight));
+            }
+            double preferredScale = Math.Min(maximumScale, SheetPlan.PreferredMainScale(geometry));
+            // Native breaks in a selected-body camera can hide the true-length dimension after saving.
+            // Keep manufacturing stock views complete; the parent overview can still use native breaks.
+            var breakPlan = currentBodyGroup == null && Enumerable.Range(0, 3).Max(index => geometry.Extent(index)) > LongPartThreshold
+                && (geometry.Family == "plate" || geometry.Family == "solid" || geometry.Family == "weldment" || (LongAssembly && orientation != "*Isometric")) && fit < preferredScale
                 ? FindViewBreak(projected, maximumWidth, maximumHeight, preferredScale) : null;
             double viewScale = breakPlan == null ? StandardViewScale(fit, maximumScale) : preferredScale;
             view.ScaleDecimal = viewScale;
@@ -372,7 +411,7 @@ namespace SemanticDrawings
             {
                 View = view,
                 Break = breakState,
-                SkipReferenceCollection = geometry.Family == "assembly" && orientation == "*Isometric"
+                SkipReferenceCollection = geometry.Family == "weldment" || (geometry.Family == "assembly" && orientation == "*Isometric")
             };
             Refresh(context);
             if (!SheetPlan.InsideFrame(context.Bounds, sheetWidth, sheetHeight))
@@ -382,6 +421,15 @@ namespace SemanticDrawings
 
             result.Views++;
             viewContexts.Add(context);
+            if (geometry.NativeBodies != null && currentBodyGroup != null)
+            {
+                if (currentBodyRegion != null)
+                {
+                    bodyViewRegions[view.Name] = currentBodyRegion;
+                }
+                result.BodyViews.Add(new BodyDrawingView { View = view.Name, Sheet = ((Sheet)sheetDocument.GetCurrentSheet()).GetName(),
+                    Model = geometry.Path, Group = currentBodyGroup, Bodies = geometry.NativeBodies.Select(body => body.Name).ToArray(), Position = currentBodyPosition });
+            }
             if (result.Views == 1)
             {
                 var sheet = (Sheet)sheetDocument.GetCurrentSheet();
@@ -435,7 +483,7 @@ namespace SemanticDrawings
                 freeProjection = SheetPlan.FindFreeBlock(sheetWidth, sheetHeight,
                     actualOutline[2] - actualOutline[0] + ObjectGap,
                     actualOutline[3] - actualOutline[1] + ObjectGap,
-                    viewContexts.Select(existingContext => existingContext.Bounds), LanePitch);
+                    viewContexts.Select(existingContext => existingContext.Bounds).Concat(sheetObstacles), LanePitch);
                 if (freeProjection == null)
                 {
                     throw new SheetCapacityException("The linked projection does not fit at its parent view scale.");
@@ -642,8 +690,7 @@ namespace SemanticDrawings
                 return false;
             }
 
-            int modelAxis = Enumerable.Range(0, 3).OrderByDescending(i => Math.Abs(context.Matrix[i * 3 + axis])).First();
-            string key = "span|" + modelAxis + "|" + Geometry.Key(Math.Min(first.Model[modelAxis], second.Model[modelAxis])) + "|" + Geometry.Key(Math.Max(first.Model[modelAxis], second.Model[modelAxis])) + "|" + (maximumArcs ? "extent" : "center");
+            string key = SpanKey(context, first.Model, second.Model, axis, maximumArcs);
             if (covered.Contains(key))
             {
                 return true;
@@ -685,8 +732,7 @@ namespace SemanticDrawings
 
         private void Span(Context context, double[] a, double[] b, int axis, string side, string role, int count, double[] forcedLabel = null)
         {
-            int physical = Enumerable.Range(0, 3).OrderByDescending(i => Math.Abs(context.Matrix[i * 3 + axis])).First();
-            string key = "span|" + physical + "|" + Geometry.Key(Math.Min(a[physical], b[physical])) + "|" + Geometry.Key(Math.Max(a[physical], b[physical])) + "|center";
+            string key = SpanKey(context, a, b, axis, false);
             if (geometry.Family == "assembly")
             {
                 key += "|" + context.View.Name;
@@ -696,7 +742,9 @@ namespace SemanticDrawings
                 return;
             }
 
-            if (geometry.Family == "assembly" || forcedLabel != null)
+            // A selected body's native endpoint dimension can disappear after rebuilding a broken view.
+            // The exact sketch reference retains the true stock length across the saved break.
+            if (geometry.Family == "assembly" || forcedLabel != null || (currentBodyGroup != null && context.Break != null))
             {
                 DerivedLinear(context, a, b, axis, side, role, count, key, false, forcedLabel);
                 return;
@@ -726,11 +774,23 @@ namespace SemanticDrawings
             }
         }
 
+        private string SpanKey(Context context, double[] a, double[] b, int axis, bool maximumArcs)
+        {
+            var direction = BodyViewFrame.Unit(Enumerable.Range(0, 3).Select(index => context.Matrix[index * 3 + axis]).ToArray());
+            if (direction[Geometry.Dominant(direction)] < 0)
+            {
+                direction = direction.Select(value => -value).ToArray();
+            }
+            double first = BodyViewFrame.Dot(a, direction), second = BodyViewFrame.Dot(b, direction);
+            return "span|" + string.Join(",", direction.Select(Geometry.Key)) + "|" + Geometry.Key(Math.Min(first, second))
+                + "|" + Geometry.Key(Math.Max(first, second)) + "|" + (maximumArcs ? "extent" : "center");
+        }
+
         private void Overall(Context context, int axis, string side, string role)
         {
-            int physical = Enumerable.Range(0, 3).OrderByDescending(index => Math.Abs(context.Matrix[index * 3 + axis])).First();
-            var first = Extreme(physical, false);
-            var last = Extreme(physical, true);
+            var direction = BodyViewFrame.Unit(Enumerable.Range(0, 3).Select(index => context.Matrix[index * 3 + axis]).ToArray());
+            var first = ExactBounds.Point(sourceModel, direction, false, geometry.NativeBodies);
+            var last = ExactBounds.Point(sourceModel, direction, true, geometry.NativeBodies);
             Span(context, first, last, axis, side, role, 1);
         }
 
@@ -1077,6 +1137,10 @@ namespace SemanticDrawings
                 }
 
                 string[] paths = BomModelPaths(bom, row);
+                foreach (var source in manufacturingSources.Where(source => paths.Any(path => Path.GetFileName(path).Equals(Path.GetFileName(source.Data.Model), StringComparison.OrdinalIgnoreCase))))
+                {
+                    source.ParentPosition = cells[0];
+                }
                 var unavailable = missingProducts.FirstOrDefault(product => paths.Any(path => Path.GetFileName(path).Equals(Path.GetFileName(product.Path), StringComparison.OrdinalIgnoreCase)));
                 bool standard = unavailable != null || (paths.Length > 0 && paths.All(path => !naming.HasDesignation(path)));
                 if (standard)
@@ -1143,7 +1207,7 @@ namespace SemanticDrawings
             dataLayer.Visible = false;
             dataLayer.Printable = false;
             ((Annotation)sourceTable.GetAnnotation()).Layer = BomDataLayer;
-            var rows = detailRows.OrderBy(cells => cells[1], StringComparer.OrdinalIgnoreCase).ToList();
+            var rows = PartsListOrder.ByPosition(detailRows).ToList();
             int sectionRow = -1;
             if (standardRows.Count > 0)
             {
@@ -1482,7 +1546,7 @@ namespace SemanticDrawings
             };
         }
 
-        private void InclinedAngle(Context context, EdgeGeometry edge, int count, double expected)
+        private void InclinedAngle(Context context, EdgeGeometry edge, int count, double expected, int? referenceAxis = null)
         {
             string key = "angle|" + Math.Round(expected, 6);
             if (covered.Contains(key))
@@ -1492,7 +1556,7 @@ namespace SemanticDrawings
 
             var a = Transform(edge.A, context.Matrix);
             var b = Transform(edge.B, context.Matrix);
-            int principal = Math.Abs(b[0] - a[0]) > Math.Abs(b[1] - a[1]) ? 0 : 1;
+            int principal = referenceAxis ?? (Math.Abs(b[0] - a[0]) > Math.Abs(b[1] - a[1]) ? 0 : 1);
             if (a[principal] > b[principal])
             {
                 var swap = a;
@@ -1953,6 +2017,13 @@ namespace SemanticDrawings
                 result.MaterialSpecification = manufacturing.Material;
             }
 
+            if (model.GetType() == SwApi.PartDocument && manufacturingSources.Any(source => source.Model == model && source.Data.IsMultibody)
+                && string.IsNullOrWhiteSpace(manufacturing.Material))
+            {
+                properties.Add3("Material", SwApi.CustomPropertyText, "Див. перелік заготовок", SwApi.ReplaceProperty);
+                result.MaterialSpecification = "Див. перелік заготовок";
+            }
+
             try
             {
                 var mass = (MassProperty)model.Extension.CreateMassProperty();
@@ -2011,6 +2082,7 @@ namespace SemanticDrawings
             log("STAGE reading manufacturing data");
             var analysisClock = System.Diagnostics.Stopwatch.StartNew();
             manufacturing = ManufacturingData.Read(model, log);
+            documentManufacturing = manufacturing;
             log("TIMING manufacturing data | " + analysisClock.Elapsed.TotalSeconds.ToString("0.0", CultureInfo.InvariantCulture) + " seconds");
             exactExtrema.Clear();
             log("STAGE reading model geometry");
@@ -2020,6 +2092,12 @@ namespace SemanticDrawings
             {
                 sw.CommandInProgress = true;
                 geometry = Geometry.Read(model);
+                manufacturingSources = ReadManufacturingSources(model);
+                if (model.GetType() == SwApi.PartDocument && manufacturingSources.Any(source => source.Model == model))
+                {
+                    geometry.Family = "weldment";
+                }
+                PrepareManufacturingViews();
             }
             finally
             {
@@ -2052,6 +2130,8 @@ namespace SemanticDrawings
                 Family = geometry.Family
             };
             log("FAMILY " + geometry.Family);
+            int modelActivationError = 0;
+            sw.ActivateDoc3(model.GetTitle(), false, 0, ref modelActivationError);
             foreach (var named in new Dictionary<string, int>
             {
                 {
@@ -2099,7 +2179,10 @@ namespace SemanticDrawings
             }
 
             var candidates = SheetPlan.Candidates(paper).ToArray();
+            var documentGeometry = geometry;
             layoutScaleLimit = 2;
+            bodyDetailScaleLimit = 1;
+            int scaleRetries = 0;
             for (int specIndex = 0; specIndex < candidates.Length; specIndex++)
             {
                 var spec = candidates[specIndex];
@@ -2107,6 +2190,10 @@ namespace SemanticDrawings
                 viewContexts.Clear();
                 layoutNotes.Clear();
                 plannedDimensions.Clear();
+                sheetObstacles.Clear();
+                bodyViewRegions.Clear();
+                fixedManufacturingCaptions.Clear();
+                currentSheetCentreStart = 0;
                 result = new DrawingResult
                 {
                     Model = Path.GetFileName(model.GetPathName()),
@@ -2137,7 +2224,11 @@ namespace SemanticDrawings
                     VerifyFrame("configuration");
                     double x = spec.MainX;
                     double maxWidth = spec.MainWidth;
-                    if (geometry.Family == "solid")
+                    if (geometry.Family == "weldment")
+                    {
+                        WeldmentOverview();
+                    }
+                    else if (geometry.Family == "solid")
                     {
                         bool wideSolid = Enumerable.Range(0, 3).Max(axis => geometry.Extent(axis)) > LongPartThreshold;
                         var main = MakeView(MainFaceView(), wideSolid ? sheetWidth / 2 : spec.MainX, sheetHeight * 0.72,
@@ -2298,11 +2389,33 @@ namespace SemanticDrawings
                     AddTechnicalRequirements();
                     var annotationNotes = layoutNotes.Concat(viewContexts.SelectMany(context => (context.View.GetNotes() as object[] ?? new object[0]).OfType<Note>())).Distinct()
                         .Where(note => ((Annotation)note.GetAnnotation()).Visible != SwApi.HiddenAnnotation).ToArray();
-                    log("LAYOUT moved=" + NativeLayout.Arrange(drawing, viewContexts.Select(context => context.View), sheetWidth, sheetHeight, annotationNotes, log, plannedDimensions, result.CentreLines, result.CentredDimensions));
+                    log("LAYOUT moved=" + NativeLayout.Arrange(drawing, viewContexts.Select(context => context.View), sheetWidth, sheetHeight, annotationNotes, log, plannedDimensions, result.CentreLines, result.CentredDimensions, sheetObstacles));
+                    result.SheetCentreLines[((Sheet)sheetDocument.GetCurrentSheet()).GetName()] = result.CentreLines.ToList();
                     result.DimensionRowsVersion = 1;
                     ActivateDrawing();
                     RestoreFrameIfNeeded();
                     VerifyFrame("layout");
+                    if (manufacturingSources.Count > 0)
+                    {
+                        try
+                        {
+                            ManufacturingSheets(spec, model);
+                        }
+                        finally
+                        {
+                            sourceModel = model;
+                            geometry = documentGeometry;
+                            manufacturing = documentManufacturing;
+                            currentBodyGroup = null;
+                            currentBodyRegion = null;
+                            currentBodyRight = null;
+                            currentBodyUp = null;
+                        }
+                    }
+                    else
+                    {
+                        result.SheetNames = (string[])sheetDocument.GetSheetNames();
+                    }
                     var referenceLayer = (Layer)((LayerMgr)drawing.GetLayerManager()).GetLayer("SG_MEASUREMENT_REFERENCES");
                     referenceLayer.Visible = false;
                     drawing.ForceRebuild3(false);
@@ -2334,14 +2447,26 @@ namespace SemanticDrawings
                     log("PAPER " + spec.Name + " insufficient: " + ex.Message);
                     double usedScale = viewContexts.Count == 0 ? 0 : viewContexts[0].View.ScaleDecimal;
                     double minimumScale = SheetPlan.MinimumMainScale(geometry);
-                    if (usedScale > minimumScale + Geometry.ToleranceMetres)
+                    double nextScale = SheetPlan.NextSmallerScale(usedScale);
+                    if (nextScale >= minimumScale && nextScale > 0 && scaleRetries < MaximumScaleRetriesPerSheet)
                     {
-                        layoutScaleLimit = Math.Max(minimumScale, usedScale / 2);
-                        log("PAPER retrying " + spec.Name + " at main scale limit " + layoutScaleLimit.ToString(CultureInfo.InvariantCulture));
+                        if (result.BodyViews.Count > 0)
+                        {
+                            bodyDetailScaleLimit = nextScale;
+                        }
+                        else
+                        {
+                            layoutScaleLimit = nextScale;
+                        }
+                        scaleRetries++;
+                        log("PAPER retrying " + spec.Name + " at " + (result.BodyViews.Count > 0 ? "body detail" : "main")
+                            + " scale limit " + (result.BodyViews.Count > 0 ? bodyDetailScaleLimit : layoutScaleLimit).ToString(CultureInfo.InvariantCulture));
                         specIndex--;
                         continue;
                     }
                     layoutScaleLimit = 2;
+                    bodyDetailScaleLimit = 1;
+                    scaleRetries = 0;
                     if (spec == candidates.Last())
                     {
                         if (exportPdf)

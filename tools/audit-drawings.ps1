@@ -5,6 +5,7 @@ $api='C:\Program Files\SOLIDWORKS Corp\SOLIDWORKS\api\redist\SolidWorks.Interop.
 Add-Type -Path $api
 $files=@(Get-ChildItem -LiteralPath (Join-Path $project 'modules') -Filter '*.cs' | Select-Object -ExpandProperty FullName)
 $files+=Join-Path $PSScriptRoot 'DrawingAudit.cs'
+$files+=Join-Path $PSScriptRoot 'ManufacturingDrawingAudit.cs'
 Add-Type -Path $files -ReferencedAssemblies @($api,'System.Core.dll','System.Web.Extensions.dll')
 if($CompileOnly) {
     Write-Output 'Compiled native drawing audit. SolidWorks was not started.'

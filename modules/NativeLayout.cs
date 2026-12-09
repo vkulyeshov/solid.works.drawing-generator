@@ -80,6 +80,7 @@ namespace SemanticDrawings
             public bool AllowInside;
             public DimensionRow Row;
             public bool KeepCentred;
+            public double[] Region;
             public List<double[]> Text = new List<double[]>();
             public List<double[]> Lines = new List<double[]>();
             public List<double[]> Baselines = new List<double[]>();
@@ -276,6 +277,13 @@ namespace SemanticDrawings
 
         private static bool Fits(Ink candidate, IEnumerable<Ink> placed, IEnumerable<View> views, double width, double height, IEnumerable<double[]> centreLines)
         {
+            if (candidate.Region != null && (candidate.Text.Any(box => box[0] < candidate.Region[0] || box[1] < candidate.Region[1]
+                || box[2] > candidate.Region[2] || box[3] > candidate.Region[3])
+                || candidate.Lines.Any(line => Math.Min(line[0], line[2]) < candidate.Region[0] || Math.Min(line[1], line[3]) < candidate.Region[1]
+                    || Math.Max(line[0], line[2]) > candidate.Region[2] || Math.Max(line[1], line[3]) > candidate.Region[3])))
+            {
+                return false;
+            }
             // Reserve the fixed datum corridors of larger dimensions before
             // placing smaller captions. Moving the large row cannot avoid a
             // small caption that sits directly on its extension line.
@@ -494,7 +502,7 @@ namespace SemanticDrawings
             }
         }
 
-        private static void ClearViewCaptions(View[] views, Note[] notes, ISet<string> planned, double width, double height, Action<string> diagnostic)
+        private static void ClearViewCaptions(View[] views, Note[] notes, ISet<string> planned, double width, double height, Action<string> diagnostic, ISet<Note> fixedCaptions)
         {
             var witnesses = new List<double[]>();
             foreach (var view in views)
@@ -519,6 +527,10 @@ namespace SemanticDrawings
                 .SelectMany(view => (view.GetNotes() as object[] ?? new object[0]).OfType<Note>())
                 .Concat(notes.Where(note =>
                 {
+                    if (fixedCaptions != null && fixedCaptions.Contains(note))
+                    {
+                        return false;
+                    }
                     var data = ((Annotation)note.GetAnnotation()).GetDisplayData() as DisplayData;
                     return data != null && Enumerable.Range(0, data.GetTextCount()).Any(index => System.Text.RegularExpressions.Regex.IsMatch(data.GetTextAtIndex(index), @"\d+\s*:\s*\d+"));
                 }))
@@ -571,17 +583,24 @@ namespace SemanticDrawings
             }
         }
 
-        public static int Arrange(ModelDoc2 drawing, IEnumerable<View> source, double width, double height, IEnumerable<Note> notes = null, Action<string> diagnostic = null, ISet<string> planned = null, IEnumerable<double[]> centreLines = null, ICollection<string> centredDimensions = null)
+        public static int Arrange(ModelDoc2 drawing, IEnumerable<View> source, double width, double height, IEnumerable<Note> notes = null, Action<string> diagnostic = null, ISet<string> planned = null, IEnumerable<double[]> centreLines = null, ICollection<string> centredDimensions = null,
+            IEnumerable<double[]> reservedAreas = null, IDictionary<string, double[]> viewRegions = null, ISet<Note> fixedCaptions = null)
         {
             var views = source.ToArray();
             var axes = (centreLines ?? Enumerable.Empty<double[]>()).ToArray();
             if (notes != null)
             {
                 var noteArray = notes.ToArray();
-                ClearViewCaptions(views, noteArray, planned, width, height, diagnostic);
+                ClearViewCaptions(views, noteArray, planned, width, height, diagnostic, fixedCaptions);
                 notes = noteArray;
             }
             var placed = new List<Ink>();
+            foreach (var box in reservedAreas ?? Enumerable.Empty<double[]>())
+            {
+                var reserved = new Ink();
+                reserved.Text.Add(box);
+                placed.Add(reserved);
+            }
             foreach (var envelope in SectionMarkerEnvelopes(views))
             {
                 var marker = new Ink();
@@ -687,6 +706,10 @@ namespace SemanticDrawings
                         Value = ((Dimension)display.GetDimension2(0)).SystemValue
                     };
                     var original = (double[])ink.Annotation.GetPosition();
+                    if (viewRegions != null && viewRegions.ContainsKey(view.Name))
+                    {
+                        ink.Region = viewRegions[view.Name];
+                    }
                     ink.Row = rows.FirstOrDefault(row => row.Name == display.GetNameForSelection());
                     if (ink.Row != null)
                     {

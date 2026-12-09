@@ -18,6 +18,7 @@ namespace SemanticDrawings
                 return;
             }
             var occupied = viewContexts.Select(context => context.Bounds).ToList();
+            occupied.AddRange(sheetObstacles);
             foreach (var context in viewContexts)
             {
                 for (var display = context.View.GetFirstDisplayDimension5() as DisplayDimension; display != null; display = display.GetNext5() as DisplayDimension)

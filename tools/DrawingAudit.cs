@@ -9,7 +9,7 @@ using SolidWorks.Interop.sldworks;
 
 namespace SemanticDrawings
 {
-    public static class DrawingAudit
+    public static partial class DrawingAudit
     {
         private const int DrawingDocument = 3;
         private const int SilentReadOnlyDetailing = 1 | 2 | 1024;
@@ -133,6 +133,11 @@ namespace SemanticDrawings
         }
         private static void AuditStandardProducts(DrawingDoc drawing, DrawingResult result, List<string> errors)
         {
+            var firstView = (View)drawing.GetFirstView();
+            foreach (var table in (firstView.GetTableAnnotations() as object[] ?? new object[0]).OfType<TableAnnotation>())
+            {
+                AuditItemTableOrder(table, errors);
+            }
             if (result.StandardProducts == null || result.StandardProducts.Count == 0)
             {
                 return;
@@ -253,6 +258,27 @@ namespace SemanticDrawings
             errors.Add("The standard products section is absent from the saved BOM.");
         }
 
+        private static void AuditItemTableOrder(TableAnnotation table, List<string> errors)
+        {
+            if ((table.ColumnCount != 4 && table.ColumnCount != 7) || table.Text2[0, 0, false].Trim() != "Поз.")
+            {
+                return;
+            }
+            var positions = new List<int>();
+            for (int row = 1; row < table.RowCount; row++)
+            {
+                int position;
+                if (int.TryParse(table.Text2[row, 0, false].Trim(), out position))
+                {
+                    positions.Add(position);
+                }
+            }
+            if (!positions.SequenceEqual(positions.OrderBy(position => position)) || positions.Distinct().Count() != positions.Count)
+            {
+                errors.Add("Saved parts table positions are not in ascending numeric order.");
+            }
+        }
+
         private static string DimensionKey(string name)
         {
             int separator = name.LastIndexOf('@');
@@ -277,6 +303,18 @@ namespace SemanticDrawings
             {
                 foreach (var job in state.Jobs.Values.Where(job => job.Status == "DONE" && (string.IsNullOrEmpty(filter) || System.Text.RegularExpressions.Regex.IsMatch(job.Model, filter, System.Text.RegularExpressions.RegexOptions.IgnoreCase))).OrderBy(job => job.Model))
                 {
+                    if (job.Result.ManufacturingTables.Count > 0 || job.Result.BodyViews.Count > 0)
+                    {
+                        var manufacturingReport = AuditManufacturingDrawing(host, job, output, reviewPdfDirectory);
+                        if (manufacturingReport.errors.Count > 0)
+                        {
+                            failed++;
+                        }
+                        report.Add(manufacturingReport);
+                        File.WriteAllText(Path.Combine(output, string.IsNullOrEmpty(filter) ? "native-audit.json" : "native-audit-filtered.json"), json.Serialize(report), Encoding.UTF8);
+                        Console.WriteLine(manufacturingReport.status + " " + job.Model + "; dimensions=" + manufacturingReport.values.Count + "; errors=" + manufacturingReport.errors.Count);
+                        continue;
+                    }
                     ModelDoc2 doc = null;
                     var errors = new List<string>();
                     var values = new List<object>();

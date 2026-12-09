@@ -210,10 +210,10 @@ namespace SemanticDrawings
                 log("SECTION rotated to fit its long axis along the sheet");
             }
             double fit = Math.Min(maximumWidth / Math.Max(Geometry.ToleranceMetres, width), maximumHeight / Math.Max(Geometry.ToleranceMetres, height));
-            double minimum = Math.Min(parentScale, SheetPlan.MinimumMainScale(geometry));
+            double minimum = Math.Min(parentScale, SheetPlan.PreferredMainScale(geometry));
             var plan = parentBreak != null ? parentBreak.Plan : fit < minimum ? FindViewBreak(matrix, maximumWidth, maximumHeight, minimum) : null;
             view.ScaleDecimal = plan == null ? StandardViewScale(fit, parentScale) : minimum;
-            if (view.ScaleDecimal < minimum)
+            if (view.ScaleDecimal < SheetPlan.MinimumMainScale(geometry))
             {
                 throw new SheetCapacityException("The full section needs a wider panel; no safe constant-section interval can be omitted.");
             }

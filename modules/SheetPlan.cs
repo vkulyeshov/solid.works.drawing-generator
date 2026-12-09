@@ -105,6 +105,16 @@ namespace SemanticDrawings
         private const double TitleBlockWidth = 0.185;
         private const double TitleBlockTop = 0.063;
         private const double TitleBlockGap = 0.003;
+        private const double UpperStampLeft = 0.020;
+        private const double UpperStampWidth = 0.070;
+        private const double UpperStampTopMargin = 0.005;
+        private const double UpperStampHeight = 0.014;
+
+        public static double[] UpperStamp(double height)
+        {
+            return new[] { UpperStampLeft, height - UpperStampTopMargin - UpperStampHeight,
+                UpperStampLeft + UpperStampWidth, height - UpperStampTopMargin };
+        }
 
         public static double BottomLimit(double width, double right)
         {
@@ -114,14 +124,16 @@ namespace SemanticDrawings
         public static bool InsideFrame(double[] bounds, double width, double height)
         {
             return bounds[0] >= 0.023 && bounds[2] <= width - 0.007
-                && bounds[1] >= BottomLimit(width, bounds[2]) && bounds[3] <= height - 0.007;
+                && bounds[1] >= BottomLimit(width, bounds[2]) && bounds[3] <= height - 0.007
+                && !NativeLayout.Overlap(bounds, UpperStamp(height), 0);
         }
 
         public static bool StrokeInsideFrame(double[] line, double width, double height)
         {
             return InsideFrame(new[] { line[0], line[1], line[0], line[1] }, width, height)
                 && InsideFrame(new[] { line[2], line[3], line[2], line[3] }, width, height)
-                && !NativeLayout.SegmentHits(line, new[] { width - TitleBlockWidth - TitleBlockGap, 0, width, TitleBlockTop });
+                && !NativeLayout.SegmentHits(line, new[] { width - TitleBlockWidth - TitleBlockGap, 0, width, TitleBlockTop })
+                && !NativeLayout.SegmentHits(line, UpperStamp(height));
         }
 
         public static double[] FitViewCenter(double x, double y, double[] bounds, double width, double height)
@@ -191,6 +203,20 @@ namespace SemanticDrawings
 
         public static double MinimumMainScale(PartGeometry geometry)
         {
+            return StandardScales.Last();
+        }
+
+        public static double NextSmallerScale(double current)
+        {
+            return StandardScales.FirstOrDefault(value => value < current - Geometry.ToleranceMetres);
+        }
+
+        public static double PreferredMainScale(PartGeometry geometry)
+        {
+            if (geometry.Family == "weldment")
+            {
+                return 0.2;
+            }
             double length = geometry.Extent(geometry.Axis);
             if (geometry.Family == "shaft")
             {

@@ -443,8 +443,105 @@ public static class PlannerTests
         CentreLineClearance();
         GearGeometryPlanning();
         ProjectedAxisPlacement();
+        WeldmentPlanning();
+        ItemLeaderPlanning();
         Console.WriteLine("Passed " + checks + " geometry and layout checks. SolidWorks was not started.");
         return checks;
+    }
+
+    private static IEnumerable<LeaderTriangle> LeaderRectangle(string body, double x1, double y1, double x2, double y2, double depth)
+    {
+        var a = new[] { x1, y1, depth };
+        var b = new[] { x2, y1, depth };
+        var c = new[] { x2, y2, depth };
+        var d = new[] { x1, y2, depth };
+        return new[] { new LeaderTriangle { Body = body, Points = new[] { a, b, c } }, new LeaderTriangle { Body = body, Points = new[] { a, c, d } } };
+    }
+
+    private static void ItemLeaderPlanning()
+    {
+        var rows = new[] { new[] { "10", "A" }, new[] { "2", "Z" }, new[] { "1", "B" } };
+        Check(PartsListOrder.ByPosition(rows).Select(row => row[0]).SequenceEqual(new[] { "1", "2", "10" }),
+            "Parts lists follow numeric item positions while preserving native BOM number-to-component links.");
+        Check(!SheetPlan.InsideFrame(new[] { 0.060, 0.280, 0.065, 0.287 }, 0.210, 0.297)
+            && !SheetPlan.StrokeInsideFrame(new[] { 0.040, 0.270, 0.100, 0.290 }, 0.210, 0.297),
+            "Dimension captions and crossing witness lines cannot enter the upper designation stamp.");
+        var rectangle = LeaderRectangle("plate", 0, 0, 0.040, 0.020, 0).ToArray();
+        var scene = BodyLeaderPlanner.Project(rectangle, point => point);
+        var target = BodyLeaderPlanner.Locate(scene, new[] { "plate" });
+        Check(target != null && Math.Abs(target.Paper[0] - 0.020) < 1e-9 && Math.Abs(target.Paper[1] - 0.010) < 1e-9,
+            "An item leader attaches at the middle of a visible plate rather than at an extreme vertex.");
+        var occluded = BodyLeaderPlanner.Project(rectangle.Concat(LeaderRectangle("front", 0, 0, 0.040, 0.020, 0.010)), point => point);
+        Check(BodyLeaderPlanner.Locate(occluded, new[] { "plate" }) == null
+            && BodyLeaderPlanner.VisibleAt(occluded, 0.020, 0.010).Body == "front",
+            "A body behind another component cannot receive a misleading leader through its occluder.");
+        var ring = LeaderRectangle("ring", 0, 0, 0.040, 0.005, 0)
+            .Concat(LeaderRectangle("ring", 0, 0.015, 0.040, 0.020, 0))
+            .Concat(LeaderRectangle("ring", 0, 0.005, 0.005, 0.015, 0))
+            .Concat(LeaderRectangle("ring", 0.035, 0.005, 0.040, 0.015, 0));
+        var ringScene = BodyLeaderPlanner.Project(ring, point => point);
+        var ringTarget = BodyLeaderPlanner.Locate(ringScene, new[] { "ring" });
+        Check(ringTarget != null && BodyLeaderPlanner.VisibleAt(ringScene, 0.020, 0.010) == null
+            && BodyLeaderPlanner.VisibleAt(ringScene, ringTarget.Paper[0], ringTarget.Paper[1]).Body == "ring",
+            "A hole at the body's bounding-box centre is avoided in favour of visible material.");
+        var broken = BodyLeaderPlanner.Project(LeaderRectangle("bar", 0, 0, 0.100, 0.010, 0), point =>
+            new[] { point[0] >= 0.060 ? point[0] - 0.012 : point[0], point[1], point[2] }, 0, new[] { new[] { 0.040, 0.060 } });
+        var brokenTarget = BodyLeaderPlanner.Locate(broken, new[] { "bar" });
+        Check(brokenTarget != null && (brokenTarget.Model[0] <= 0.040 || brokenTarget.Model[0] >= 0.060)
+            && BodyLeaderPlanner.VisibleAt(broken, 0.044, 0.005) == null,
+            "Item leaders stay on retained material and never attach inside a view's omitted interval or paper gap.");
+    }
+
+    private static void WeldmentPlanning()
+    {
+        Check(WeldmentData.UsableValue("\"LENGTH@@@Cut@Part.SLDPRT\"", "1262") == "1262",
+            "Resolved stock properties replace their native link expressions.");
+        Check(WeldmentData.UsableValue("\"SW-Material@Body@Part\"", "") == "",
+            "An unresolved native material expression cannot appear as a manufacturing specification.");
+        Check(WeldmentData.Number("244,761 mm") == 244.761 && WeldmentData.Number("not supplied") == null,
+            "Stock lengths accept decimal commas without fabricating a missing numeric value.");
+        Check(WeldmentData.Angle("10°30'0\"") == "10,5°" && WeldmentData.Angle("") == "—",
+            "Cut angles preserve minutes and distinguish absent data from a square cut.");
+        Check(WeldmentData.RectangularProfile("Труба 40×20×2.0 ГОСТ 8645-68").SequenceEqual(new[] { 40.0, 20.0, 2.0 })
+            && WeldmentData.RectangularProfile("Труба 40х20х2,5")[2] == 2.5,
+            "Rectangular profile dimensions are read independently of the standard's numeric designation.");
+        Check(WeldmentData.RectangularProfile("Pipe diameter 42 wall 2") == null,
+            "A round or unspecified tube cannot be interpreted as a rectangular profile.");
+        var tube = new PartGeometry();
+        foreach (int axis in new[] { 1, 2 })
+        {
+            double outside = axis == 1 ? 0.040 : 0.020;
+            foreach (double distance in new[] { 0.0, 0.002, outside - 0.002, outside })
+            {
+                var normal = new double[3];
+                var origin = new double[3];
+                normal[axis] = 1;
+                origin[axis] = distance;
+                tube.Planes.Add(new PlaneGeometry { Normal = normal, Origin = origin });
+            }
+        }
+        var tubeAlong = new[] { 1.0, 0.0, 0.0 };
+        var tubeUp = new[] { 0.0, 1.0, 0.0 };
+        Check(TubeProfilePlanning.MatchesStandardSection("Труба 40×20×2.0 ГОСТ 8645-68", tube, tubeAlong, tubeUp),
+            "A verified GOST stock section is specified by designation without a redundant end view and section dimensions.");
+        Check(!TubeProfilePlanning.MatchesStandardSection("Труба 40×20×2.5 ГОСТ 8645-68", tube, tubeAlong, tubeUp)
+            && !TubeProfilePlanning.MatchesStandardSection("Custom tube 40×20×2.0", tube, tubeAlong, tubeUp),
+            "A nonstandard designation or a wall that disagrees with geometry retains explicit profile detailing.");
+        tube.Planes.Add(new PlaneGeometry { Normal = tubeUp, Origin = new[] { 0.0, 0.006, 0.0 } });
+        Check(!TubeProfilePlanning.MatchesStandardSection("Труба 40×20×2.0 ГОСТ 8645-68", tube, tubeAlong, tubeUp),
+            "A machined section with extra surface levels cannot be reduced to its original standard stock outline.");
+        var right = BodyViewFrame.Unit(new[] { 1.0, 2.0, 3.0 });
+        var up = BodyViewFrame.Unit(BodyViewFrame.Cross(new[] { 0.0, 0.0, 1.0 }, right));
+        var matrix = BodyViewFrame.Matrix(right, up);
+        Check(Math.Abs(Enumerable.Range(0, 3).Sum(index => right[index] * matrix[index * 3]) - 1) < 1e-10
+            && Math.Abs(Enumerable.Range(0, 3).Sum(index => right[index] * matrix[index * 3 + 1])) < 1e-10,
+            "A body frame projects its true longitudinal direction onto paper X without shortening it.");
+        var tilted = new PartGeometry { FaceNormal = new[] { 0.0, 0.0, 1.0 } };
+        tilted.Edges.Add(new EdgeGeometry { Kind = "line", A = new double[3], B = new[] { 0.3, 0.4, 0.0 } });
+        double[] along, vertical;
+        BodyViewFrame.Directions(tilted, false, out along, out vertical);
+        Check(Math.Abs(BodyViewFrame.Dot(along, vertical)) < 1e-10 && Math.Abs(along[0] - 0.6) < 1e-10,
+            "Inclined body detail views follow the geometry instead of an axis-aligned bounding box.");
     }
 
     private static void NativeShutdownDeadline()
@@ -970,7 +1067,10 @@ public static class PlannerTests
         transmission.Cylinders[1].Origin[1] += 0.001;
         Check(AssemblyGeometry.PitchPattern(transmission) == null, "An irregular ring of concave profile arcs does not become a false transmission pitch circle.");
         var compactAssembly = new PartGeometry { Family = "assembly", Bounds = new[] { 0.0, 0.0, 0.0, 0.140, 0.084, 0.120 } };
-        Check(SheetPlan.MinimumMainScale(compactAssembly) == 1, "A compact assembly does not silently fall back to unreadable half-size views after one failed layout trial.");
+        Check(SheetPlan.PreferredMainScale(compactAssembly) == 1 && SheetPlan.MinimumMainScale(compactAssembly) < 0.5,
+            "A preferred readable scale does not impose an artificial 1:2 lower limit on layout trials.");
+        Check(SheetPlan.NextSmallerScale(0.5) == 0.4 && SheetPlan.NextSmallerScale(0.4) == 0.25,
+            "Layout retries consider the next standard scales, including 1:2.5 and 1:4.");
         var occupied = new[] { new[] { 0.025, 0.150, 0.185, 0.280 } };
         var free = SheetPlan.FindFreeBlock(0.210, 0.297, 0.120, 0.030, occupied, 0.004);
         Check(free != null && free[3] < 0.150 && free[1] >= 0.063, "Technical text uses genuine free space above the title block without covering a view.");

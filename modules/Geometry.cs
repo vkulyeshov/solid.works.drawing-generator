@@ -81,6 +81,7 @@ namespace SemanticDrawings
         public bool AxialAssembly;
         public bool BreakGeometryVerified = true;
         public List<BreakFaceGeometry> BreakFaces = new List<BreakFaceGeometry>();
+        internal Body2[] NativeBodies;
         public double Extent(int axis)
         {
             return Bounds[axis + 3] - Bounds[axis];
@@ -142,7 +143,7 @@ namespace SemanticDrawings
             return result;
         }
 
-        public static PartGeometry Read(ModelDoc2 document)
+        public static PartGeometry Read(ModelDoc2 document, Body2[] selectedBodies = null)
         {
             var result = new PartGeometry
             {
@@ -159,7 +160,8 @@ namespace SemanticDrawings
 
             var part = (PartDoc)document;
             Console.WriteLine("GEOMETRY bodies");
-            var bodies = part.GetBodies2(0, true) as object[];
+            var bodies = selectedBodies == null ? part.GetBodies2(0, true) as object[] : selectedBodies.Cast<object>().ToArray();
+            result.NativeBodies = selectedBodies;
             if (bodies == null || bodies.Length == 0)
             {
                 throw new InvalidOperationException("No visible solid bodies.");
